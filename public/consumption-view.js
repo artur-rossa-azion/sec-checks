@@ -1,6 +1,7 @@
 import { el, formatDate } from './ui.js'
 import { badge } from './charts.js'
 import { KEY_METRICS, MIN_REQUESTS, projectMonth, accountingCsv } from './consumption.js'
+import { percent, change as signedChange } from './format.js'
 
 const SVG = 'http://www.w3.org/2000/svg'
 const CONTRACT =
@@ -25,7 +26,7 @@ export function compact(value, unit = '') {
   return unit && unit !== 'units' ? `${text} ${unit}` : text
 }
 
-const pct = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`)
+const pct = percent
 
 /** Vertical bars per month; the current month is drawn lighter, with its month-end projection as a dashed outline. */
 export function monthlyBars(row, months, { width = 720, height = 220 } = {}) {
@@ -72,7 +73,7 @@ function tile(label, row, months) {
     el('span', { class: 'azc-meta', text: projection != null ? `${compact(projection, row.unit)} projected for ${current.short}` : `${current?.short || ''} so far` }),
     el('span', { class: 'azc-meta' }, [
       `${prev ? prev.short : 'Previous'}: ${compact(last, row?.unit)}`,
-      change != null ? el('span', { class: change > 0 ? 'delta-up-neutral' : 'delta-down-neutral', text: ` · ${change > 0 ? '+' : ''}${Math.round(change * 100)}%` }) : null,
+      change != null ? el('span', { class: 'delta-neutral', text: ` · projection ${signedChange(change)}`, title: `${current.short} projected at the daily average so far, compared with ${prev.short}` }) : null,
     ]),
   ])
 }

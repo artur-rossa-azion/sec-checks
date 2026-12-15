@@ -24,24 +24,52 @@ const MAX_LOG_LINES = 40
 const PAGE_SIZE = 25
 const SEARCH_DEBOUNCE_MS = 300
 const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '' }
-const TABS = [
+// "Security Checks" (the app name, home) is the original page: metrics, workload list, drawer and report. Insights and
+// Consumption are added in the header nav. Old hashes from the first tabbed version still land in the right place.
+const INSIGHT_TABS = [
   { id: 'overview', label: 'Overview' },
-  { id: 'workloads', label: 'Workloads' },
   { id: 'risks', label: 'Risks' },
   { id: 'domains', label: 'Domains' },
-  { id: 'consumption', label: 'Consumption' },
-  { id: 'report', label: 'Report' },
 ]
-
-/** The tab in the URL hash, so back, forward and shared links keep the view. */
-function currentTab() {
-  const id = location.hash.replace(/^#/, '')
-  return TABS.some((t) => t.id === id) ? id : 'overview'
+const LEGACY = { overview: 'insights', risks: 'insights/risks', domains: 'insights/domains', workloads: '' }
+const HEADINGS = {
+  insights: { title: 'Insights', description: 'What to fix first across the scanned workloads: hardening score, open risks by severity and control, and the certificate, headers and DNS of every domain.' },
+  consumption: { title: 'Consumption', description: 'Usage of this account by product and month, and how much of each workload traffic ran through the Firewall and the WAF.' },
 }
 
-function go(tab) {
-  if (currentTab() === tab && location.hash) render()
-  else location.hash = tab
+/** { page: checks | insights | consumption | report, sub } from the URL hash, so back, forward and links keep the view. */
+function route() {
+  let id = location.hash.replace(/^#/, '')
+  if (LEGACY[id] != null) id = LEGACY[id]
+  const [page, sub] = id.split('/')
+  if (page === 'insights') return { page, sub: INSIGHT_TABS.some((t) => t.id === sub) ? sub : 'overview' }
+  if (page === 'consumption' || page === 'report') return { page }
+  return { page: 'checks' }
+}
+
+const currentTab = () => route().page
+
+function hashFor(page, sub) {
+  if (page === 'checks') return ''
+  if (page === 'insights') return sub && sub !== 'overview' ? `insights/${sub}` : 'insights'
+  return page
+}
+
+function go(page, sub) {
+  const next = hashFor(page, sub)
+  if (location.hash.replace(/^#/, '') === next) render()
+  else if (next) location.hash = next
+  else history.pushState(null, '', location.pathname + location.search), render()
+}
+
+/** Marks the header nav item of the current page. */
+function markNav() {
+  const page = currentTab()
+  for (const a of document.querySelectorAll('.azc-header__nav a, .azc-menu__nav-mirror')) {
+    const target = (a.getAttribute('href') || '').replace(/^#/, '').split('/')[0]
+    if (target === page) a.setAttribute('aria-current', 'page')
+    else a.removeAttribute('aria-current')
+  }
 }
 
 const state = {
@@ -120,11 +148,34 @@ function renderActions() {
   const busy = state.running || state.listing
   actions.replaceChildren(
     state.canSwitch ? button('Switch account', switchAccount, 'outlined', { disabled: busy }) : '',
-    currentTab() === 'workloads' || state.selected.size
+    currentTab() === 'checks' ? button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }) : '',
+    currentTab() === 'checks' || state.selected.size
       ? button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size })
       : '',
     button(state.listing ? 'Listing workloads…' : busy ? 'Scanning…' : 'Scan all', scanAll, 'primary', { disabled: busy || state.listing || state.total === 0 }),
   )
+}
+
+function metricCard(label, value, extra) {
+  return el('div', { class: 'azc-card azc-card--compact' }, [el('div', { class: 'metric-label', text: label }), el('div', { class: 'azc-row' }, [el('span', { class: 'azc-metric', text: value }), extra])])
+}
+
+function renderMetrics(saved) {
+  const entries = Object.values(saved.targets).filter((e) => latest(e))
+  const scores = entries.map((e) => latest(e).summary.score)
+  const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
+  const prevScores = entries.map((e) => (previous(e) || latest(e)).summary.score)
+  const prevAvg = prevScores.length ? Math.round(prevScores.reduce((a, b) => a + b, 0) / prevScores.length) : null
+  const sum = (k) => entries.reduce((n, e) => n + latest(e).summary.counts[k], 0)
+  let resolved = 0
+  for (const e of entries) if (previous(e)) resolved += store.diffScans(previous(e), latest(e)).resolved.length
+  return el('div', { class: 'azc-grid metrics' }, [
+    metricCard('Workloads scanned', `${entries.length}/${state.total ?? '—'}`),
+    metricCard('Average score', avg == null ? '—' : String(avg), avg == null ? null : delta(avg, prevAvg)),
+    metricCard('Open critical risks', String(sum('critical'))),
+    metricCard('Open high risks', String(sum('high'))),
+    metricCard('Resolved since previous scan', String(resolved)),
+  ])
 }
 
 /** A workload from the loaded pages, or rebuilt from saved results when it was opened from another tab. */
@@ -173,15 +224,10 @@ async function loadPage(page) {
 }
 
 function refreshList() {
-  if (!state.user || currentTab() === 'report') return
+  if (!state.user || currentTab() !== 'checks') return
   document.getElementById('workload-list')?.replaceWith(renderWorkloadList())
+  content.querySelector('.metrics')?.replaceWith(renderMetrics(store.loadAll()))
   renderActions()
-}
-
-function riskCell(counts) {
-  const total = SEVERITIES.reduce((n, k) => n + counts[k], 0)
-  const text = SEVERITIES.filter((k) => counts[k]).map((k) => `${counts[k]} ${k}`).join(', ') || 'No open risks'
-  return el('div', { class: 'cell-risks__wrap', title: text }, [severityBar(counts, { legend: false, height: 8 }), el('span', { class: 'azc-num cell-risks__total', text: String(total) })])
 }
 
 function messageRow(children) {
@@ -207,7 +253,7 @@ function renderWorkloadList() {
         },
       }),
     ])),
-    ...['Workload', 'Score', 'Change', 'Trend', 'Open risks', 'Last scan'].map((h) => el('th', { text: h })),
+    ...['Workload', 'Score', 'Change', 'Trend', 'Critical', 'High', 'Medium', 'Low', 'Last scan'].map((h) => el('th', { text: h })),
   ])
 
   const body = rows.map((w) => {
@@ -237,7 +283,7 @@ function renderWorkloadList() {
       el('td', {}, scoreTag(last?.summary.score)),
       el('td', {}, delta(last?.summary.score, previous(entry)?.summary.score)),
       el('td', {}, sparkline((entry?.scans || []).slice(-12).map((s) => s.summary.score))),
-      el('td', { class: 'cell-risks' }, counts ? riskCell(counts) : el('span', { class: 'azc-meta', text: '—' })),
+      ...SEVERITIES.map((k) => el('td', { class: 'azc-num', text: counts ? String(counts[k]) : '—' })),
       el('td', {}, statusCell(w, entry)),
     ])
   })
@@ -301,15 +347,14 @@ function setHeading({ title, description }) {
   pageDescription.textContent = description
 }
 
-function renderTabs(saved) {
+function renderInsightTabs(saved, active) {
   const view = accountView(saved)
-  const counts = { risks: view.open.length || null, domains: view.entries.length ? domainRows(saved).length || null : null, workloads: state.total }
-  const active = currentTab()
+  const counts = { risks: view.open.length || null, domains: view.entries.length ? domainRows(saved).length || null : null }
   return el(
     'div',
-    { class: 'azc-tabs app-tabs', role: 'tablist', 'aria-label': 'Views' },
-    TABS.map((t) =>
-      el('button', { type: 'button', class: 'azc-tab', role: 'tab', 'aria-selected': String(t.id === active), onClick: () => go(t.id) }, [
+    { class: 'azc-tabs app-tabs', role: 'tablist', 'aria-label': 'Insights' },
+    INSIGHT_TABS.map((t) =>
+      el('button', { type: 'button', class: 'azc-tab', role: 'tab', 'aria-selected': String(t.id === active), onClick: () => go('insights', t.id) }, [
         el('span', { text: t.label }),
         counts[t.id] != null ? el('span', { class: 'app-tabs__count', text: String(counts[t.id]) }) : null,
       ]),
@@ -319,40 +364,42 @@ function renderTabs(saved) {
 
 const openRisks = (filter) => {
   state.riskFilter = filter
-  go('risks')
+  go('insights', 'risks')
   window.scrollTo({ top: 0 })
 }
 
+function renderConsumptionPage() {
+  const c = state.consumption
+  if (!c.accounting && !c.loading && !c.error) queueMicrotask(loadConsumption)
+  return renderConsumption(c, {
+    onLoad: loadConsumption,
+    onMetric: (metric) => ((state.consumption = { ...state.consumption, metric }), render()),
+    onOpenWorkload: (id) => openDrawer(Number(id)),
+    workloadName: (id) => workloadById(Number(id))?.name || null,
+    isStatic: (id) => {
+      const w = workloadById(Number(id))
+      return w ? isStaticWorkload(w) : false
+    },
+    accountName: state.account?.name,
+  })
+}
+
 function render() {
+  markNav()
   if (!state.user) return
-  const tab = currentTab()
-  if (tab === 'report') return renderReportView()
+  const { page, sub } = route()
+  if (page === 'report') return renderReportView()
   const saved = store.loadAll()
-  setHeading(LIST_HEADING)
+  setHeading(HEADINGS[page] || LIST_HEADING)
   renderActions()
-  let view
-  if (tab === 'workloads') view = [renderToolbar(), renderRunPanel() || '', renderWorkloadList()]
-  else if (tab === 'risks') view = [renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })]
-  else if (tab === 'domains') view = [renderDomains(saved, { onOpenWorkload: openDrawer })]
-  else if (tab === 'consumption') {
-    const c = state.consumption
-    if (!c.accounting && !c.loading && !c.error) queueMicrotask(loadConsumption)
-    view = [
-      renderConsumption(c, {
-        onLoad: loadConsumption,
-        onMetric: (metric) => ((state.consumption = { ...state.consumption, metric }), render()),
-        onOpenWorkload: (id) => openDrawer(Number(id)),
-        workloadName: (id) => workloadById(Number(id))?.name || null,
-        isStatic: (id) => {
-          const w = workloadById(Number(id))
-          return w ? isStaticWorkload(w) : false
-        },
-        accountName: state.account?.name,
-      }),
-    ]
-  }
-  else view = [renderRunPanel() || '', renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })]
-  content.replaceChildren(renderTabs(saved), ...view)
+  if (page === 'insights') {
+    let view
+    if (sub === 'risks') view = renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })
+    else if (sub === 'domains') view = renderDomains(saved, { onOpenWorkload: openDrawer })
+    else view = renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })
+    content.replaceChildren(renderInsightTabs(saved, sub), sub === 'overview' ? renderRunPanel() || '' : '', view)
+  } else if (page === 'consumption') content.replaceChildren(renderConsumptionPage())
+  else content.replaceChildren(renderMetrics(saved), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
   if (state.drawerId != null) renderDrawer()
 }
 
@@ -462,7 +509,8 @@ async function scan(ids) {
     items: new Map(targets.map((w) => [w.id, { name: w.name, status: 'queued', steps: [], current: '' }])),
     expanded: new Map(),
   }
-  if (!['overview', 'workloads'].includes(currentTab())) location.hash = 'workloads'
+  // The progress panel lives on the original page and on Insights > Overview.
+  if (!(currentTab() === 'checks' || (currentTab() === 'insights' && route().sub === 'overview'))) go('checks')
   render()
   document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains), coverage: coverageForScan })
@@ -648,12 +696,11 @@ function renderReportView() {
     description: `${state.account?.name || user?.name || 'Azion account'}${state.account?.clientId || user?.clientId ? ` · account ${state.account?.clientId || user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
   })
   actions.replaceChildren(
-    button('Back to overview', () => ((state.reportIds = null), go('overview')), 'outlined'),
+    button('Back to workloads', () => ((state.reportIds = null), go('checks')), 'outlined'),
     button('Print', () => window.print(), 'secondary', { disabled: !entries.length }),
   )
   closeDrawer()
   content.replaceChildren(
-    renderTabs(store.loadAll()),
     entries.length
       ? buildReport({ entries })
       : el('div', { class: 'azc-card azc-empty' }, [el('span', { text: 'No scanned workload in this selection. Scan at least one workload to build the report.' })]),
@@ -766,6 +813,7 @@ async function load(session) {
 
 document.getElementById('drawer-close').addEventListener('click', closeDrawer)
 window.addEventListener('hashchange', render)
+window.addEventListener('popstate', render)
 
 let printTheme = null
 window.addEventListener('beforeprint', () => {
@@ -783,7 +831,10 @@ document.addEventListener('keydown', (e) => {
 
 AzionCommunity.init({
   appName: 'Security Checks',
-  nav: [],
+  nav: [
+    { label: 'Insights', href: '#insights' },
+    { label: 'Consumption', href: '#consumption' },
+  ],
   menu: [
     { label: 'Report', onClick: () => openReport() },
     { label: 'Clear saved results', onClick: clearResults, danger: true },

@@ -1,4 +1,5 @@
 import { getOne, getOptional, getAll, getAllOptional, startProbe, probeResult, siteCheck } from './api.js'
+import { percent } from './format.js'
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low']
 export const WEIGHTS = { critical: 25, high: 10, medium: 5, low: 2 }
@@ -919,7 +920,7 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
         const row = cov.byWorkload.get(String(workload.id))
         const days = cov.days || 30
         if (!row || row.requests < MIN_TRAFFIC) return log(`${row ? row.requests.toLocaleString('en-US') : 'No'} requests in the last ${days} days, below ${MIN_TRAFFIC.toLocaleString('en-US')}: not evaluated`)
-        const pct = (v) => `${Math.round(v * 100)}%`
+        const pct = percent
         const total = row.requests.toLocaleString('en-US')
         log(`Last ${days} days: ${total} requests · ${pct(row.firewallShare)} with the Firewall · ${pct(row.wafShare)} inspected by the WAF`)
         const data = { requests: row.requests, firewall: row.firewall, waf: row.waf, days }

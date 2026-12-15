@@ -36,20 +36,22 @@ src/functions/
   community-auth.js              kit session handler, never edit
 ```
 
-## Views
+## Pages
 
-Tabs live in the URL hash, so back, forward and shared links keep the view.
+"Security Checks", the app name, is the original page: workload metrics, the workload list with scans, the drawer and the report. Two pages were added in the header nav. Pages live in the URL hash, so back, forward and shared links keep the view.
 
-| Tab | Hash | Shows |
+| Page | Hash | Shows |
 |---|---|---|
-| Overview | `#overview` | Hardening score gauge (controls applied, not effectiveness), open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, average score over time with good and at-risk bands, workloads with the lowest score |
-| Workloads | `#workloads` | The workload list with score, trend and an open-risk bar per row, selection and scans. The drawer shows control tiles (worst finding per control), the workload domains and every finding |
-| Risks | `#risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
-| Domains | `#domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
+| Security Checks | (none) | Metrics, the workload list with score, trend and open risks per severity, selection and scans. The drawer adds control tiles (worst finding per control) and domain cards |
+| Insights › Overview | `#insights` | Hardening score gauge (controls applied, not effectiveness), open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, score over time with good and at-risk bands, workloads with the lowest score |
+| Insights › Risks | `#insights/risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
+| Insights › Domains | `#insights/domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
 | Consumption | `#consumption` | Year-to-date usage by product and month (accounting API), tiles with the month so far, its projection and the previous month, monthly bars per metric, protection coverage per workload over the last 30 days (share of requests with the Firewall and inspected by the WAF) and the full table with CSV download. Prices, reservation and overage are not shown |
 | Report | `#report` | Printable report with the same charts, the domain table and one section per workload |
 
-Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `--text-*`, `--brand-orange`), so they follow the light and dark themes and print in color.
+Hashes of the first tabbed version (`#overview`, `#risks`, `#domains`, `#workloads`) land on the matching page.
+
+Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `--text-*`, `--brand-orange`), so they follow the light and dark themes and print in color. Percentages never overstate (`public/format.js`): 100% only when complete, one decimal between 99% and 100%, "<1%" for a small non-zero share.
 
 ## Checks
 
