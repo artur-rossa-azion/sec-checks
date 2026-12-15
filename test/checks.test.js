@@ -117,6 +117,8 @@ test('checks that add consumption carry a contract notice, others do not', () =>
   assert.match(contractNotice('ORG-SHIELD'), /Origin Shield/)
   assert.equal(contractNotice('TLS-MIN'), null)
   assert.equal(contractNotice('HDR-GRADE'), null)
+  assert.match(contractNotice('WAF-COVERAGE'), /WAF/)
+  assert.match(contractNotice('FW-TRAFFIC'), /Firewall/)
 })
 
 test('not applicable checks are left out of the score', () => {
@@ -229,6 +231,40 @@ describe('scanWorkload', () => {
     assert.doesNotMatch(missing.recommendation, /WAF in Blocking|with WAF/)
     assert.match(missing.recommendation, /Network Lists/)
     for (const f of result.findings.filter((f) => f.status === 'fail')) assert.doesNotMatch(f.id, /^(WAF|BOT)-|FW-RATE/, `${f.id} is recommended on a static workload`)
+  })
+
+  test('traffic coverage: part of the traffic without the Firewall, little of it inspected by the WAF', async () => {
+    const cov = { days: 30, byWorkload: new Map([['10', { requests: 100000, firewall: 80000, waf: 20000, firewallShare: 0.8, wafShare: 0.2 }]]) }
+    const { findings } = await createScanner({ coverage: async () => cov }).scanWorkload(WORKLOAD)
+    const fw = byId(findings, 'FW-TRAFFIC')[0]
+    assert.equal(fw.status, 'fail')
+    assert.match(fw.title, /20% of the traffic ran without the Firewall/)
+    const waf = byId(findings, 'WAF-COVERAGE')[0]
+    assert.equal(waf.severity, 'medium')
+    assert.match(waf.title, /only 20%/)
+  })
+
+  test('traffic coverage: no finding below 1,000 requests or without consumption access', async () => {
+    const few = { days: 30, byWorkload: new Map([['10', { requests: 999, firewall: 0, waf: 0 }]]) }
+    for (const coverage of [async () => few, async () => null, async () => { throw new Error('403') }]) {
+      const { findings } = await createScanner({ coverage }).scanWorkload(WORKLOAD)
+      assert.equal(byId(findings, 'FW-TRAFFIC').length + byId(findings, 'WAF-COVERAGE').length, 0)
+    }
+  })
+
+  test('traffic coverage: a workload without a Firewall is reported once, with its traffic in FW-MISSING', async () => {
+    const cov = { days: 30, byWorkload: new Map([['13', { requests: 5000, firewall: 0, waf: 0, firewallShare: 0, wafShare: 0 }]]) }
+    const { findings } = await createScanner({ coverage: async () => cov }).scanWorkload({ ...WORKLOAD, id: 13, tls: {} })
+    assert.equal(byId(findings, 'FW-TRAFFIC').length, 0)
+    assert.equal(byId(findings, 'WAF-COVERAGE').length, 0)
+    assert.match(byId(findings, 'FW-MISSING')[0].detail, /5,000 requests in the last 30 days ran without a Firewall/)
+  })
+
+  test('traffic coverage: not applicable to the WAF on static workloads', async () => {
+    const cov = { days: 30, byWorkload: new Map([['10', { requests: 100000, firewall: 100000, waf: 0, firewallShare: 1, wafShare: 0 }]]) }
+    const { findings } = await createScanner({ coverage: async () => cov, isStatic: () => true }).scanWorkload(WORKLOAD)
+    assert.equal(byId(findings, 'WAF-COVERAGE')[0].status, 'not_applicable')
+    assert.equal(byId(findings, 'FW-TRAFFIC')[0].status, 'pass')
   })
 
   test('a certificate the user cannot read is inconclusive, not a risk', async () => {

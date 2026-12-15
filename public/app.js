@@ -6,6 +6,8 @@ import { switchStatus, openSwitchDialog } from './switch.js'
 import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
 import { renderOverview, renderRisks, renderDomains, accountView, domainRows, controlTiles, domainCards } from './views.js'
 import { severityBar } from './charts.js'
+import { loadAccounting, loadCoverage } from './consumption.js'
+import { renderConsumption } from './consumption-view.js'
 
 const SCAN_CONCURRENCY = 2
 
@@ -27,6 +29,7 @@ const TABS = [
   { id: 'workloads', label: 'Workloads' },
   { id: 'risks', label: 'Risks' },
   { id: 'domains', label: 'Domains' },
+  { id: 'consumption', label: 'Consumption' },
   { id: 'report', label: 'Report' },
 ]
 
@@ -58,6 +61,34 @@ const state = {
   switchStatus: null,
   account: null,
   riskFilter: {},
+  consumption: { accounting: null, coverage: null, error: null, loading: false, metric: null },
+}
+
+/**
+ * Reads year-to-date accounting and the last 30 days of protection coverage. Coverage failing alone leaves the tab
+ * working; accounting failing shows why (403 means no billing read access).
+ */
+async function loadConsumption() {
+  const token = loadToken
+  state.consumption = { ...state.consumption, loading: true, error: null }
+  if (currentTab() === 'consumption') render()
+  const [accounting, coverage, names] = await Promise.allSettled([loadAccounting(), loadCoverage(), getAll('/v4/workspace/workloads')])
+  if (token !== loadToken) return
+  if (names.status === 'fulfilled') remember(names.value)
+  state.consumption = {
+    ...state.consumption,
+    loading: false,
+    accounting: accounting.status === 'fulfilled' ? accounting.value : null,
+    coverage: coverage.status === 'fulfilled' ? coverage.value : null,
+    error: accounting.status === 'rejected' ? accounting.reason : null,
+  }
+  if (currentTab() === 'consumption') render()
+}
+
+/** Coverage for the scanner: the one already read, or a fresh read shared with the Consumption tab. */
+function coverageForScan() {
+  if (state.consumption.coverage) return Promise.resolve(state.consumption.coverage)
+  return loadCoverage().then((c) => ((state.consumption = { ...state.consumption, coverage: c }), c))
 }
 
 const toast = (message, severity = 'info') => AzionCommunity.toast(message, { severity })
@@ -303,6 +334,23 @@ function render() {
   if (tab === 'workloads') view = [renderToolbar(), renderRunPanel() || '', renderWorkloadList()]
   else if (tab === 'risks') view = [renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })]
   else if (tab === 'domains') view = [renderDomains(saved, { onOpenWorkload: openDrawer })]
+  else if (tab === 'consumption') {
+    const c = state.consumption
+    if (!c.accounting && !c.loading && !c.error) queueMicrotask(loadConsumption)
+    view = [
+      renderConsumption(c, {
+        onLoad: loadConsumption,
+        onMetric: (metric) => ((state.consumption = { ...state.consumption, metric }), render()),
+        onOpenWorkload: (id) => openDrawer(Number(id)),
+        workloadName: (id) => workloadById(Number(id))?.name || null,
+        isStatic: (id) => {
+          const w = workloadById(Number(id))
+          return w ? isStaticWorkload(w) : false
+        },
+        accountName: state.account?.name,
+      }),
+    ]
+  }
   else view = [renderRunPanel() || '', renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })]
   content.replaceChildren(renderTabs(saved), ...view)
   if (state.drawerId != null) renderDrawer()
@@ -417,7 +465,7 @@ async function scan(ids) {
   if (!['overview', 'workloads'].includes(currentTab())) location.hash = 'workloads'
   render()
   document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains) })
+  const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains), coverage: coverageForScan })
   const queue = [...targets]
 
   async function worker() {
@@ -707,6 +755,7 @@ async function load(session) {
   state.account = account
   store.useAccount(session.user, account)
   state.known = new Map()
+  state.consumption = { accounting: null, coverage: null, error: null, loading: false, metric: null }
   state.selected.clear()
   state.list = { ...EMPTY_LIST }
   state.total = null

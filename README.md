@@ -16,6 +16,8 @@ public/
   app.js                         tabs, workload table, drawer, scan queue and progress, report view
   views.js                       Overview, Risks and Domains tabs, control tiles, header strip
   charts.js                      score gauge, severity bar, stacked rows, trend chart, badges (SVG, kit tokens)
+  consumption.js                 accounting and consumption GraphQL queries, consolidation, coverage, CSV
+  consumption-view.js            Consumption tab: tiles, monthly bars with projection, coverage, product table
   api.js                         Azion API v4 and v3 calls through the Function, pagination
   checks.js                      check catalog and scanner
   store.js                       localStorage history and scan diff
@@ -44,6 +46,7 @@ Tabs live in the URL hash, so back, forward and shared links keep the view.
 | Workloads | `#workloads` | The workload list with score, trend and an open-risk bar per row, selection and scans. The drawer shows control tiles (worst finding per control), the workload domains and every finding |
 | Risks | `#risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
 | Domains | `#domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
+| Consumption | `#consumption` | Year-to-date usage by product and month (accounting API), tiles with the month so far, its projection and the previous month, monthly bars per metric, protection coverage per workload over the last 30 days (share of requests with the Firewall and inspected by the WAF) and the full table with CSV download. Prices, reservation and overage are not shown |
 | Report | `#report` | Printable report with the same charts, the domain table and one section per workload |
 
 Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `--text-*`, `--brand-orange`), so they follow the light and dark themes and print in color.
@@ -80,6 +83,8 @@ Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `-
 | `TLS-CERT-HOST` | high | The domain presents a certificate that does not cover it, has expired or has an incomplete chain | site check |
 | `HDR-GRADE` | low for grade B, medium for C and D | Security headers of the home page, graded A to D by how many of six are missing or weak: HSTS with `max-age`, CSP without `unsafe-inline`, `unsafe-eval` or a bare `*`, X-Frame-Options or `frame-ancestors`, `nosniff`, Referrer-Policy, Permissions-Policy. Graded only on 2xx or 3xx answers. A JSON answer is graded only on HSTS and `nosniff` (A, B or C), and a redirect only on HSTS (A or B) | site check |
 | `HDR-LEAK` | low | `X-Powered-By`, or a `Server` header with a version (Azion's own Server header is ignored) | site check |
+| `FW-TRAFFIC` | critical | Under 95% of the last 30 days of requests ran with an active Firewall (workloads with 1,000+ requests; a workload without a Firewall is reported by `FW-MISSING` with its traffic) | consumption API |
+| `WAF-COVERAGE` | high when no request reached the WAF, medium under 50% | Share of the last 30 days of requests the WAF inspected (static files left out on purpose count as not inspected; not evaluated when no rule applies a WAF) | consumption API |
 | `DNS-AZION` | high, low when the name does not resolve | The domain resolves to another destination or a private address instead of Azion. Only A records is inconclusive, because an Edge DNS ANAME answers the same way | site check, dns.google |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
 
@@ -88,6 +93,17 @@ Hardening score: it measures which protections are applied and how they are conf
 ## Static content
 
 A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect, so the app never recommends them there. When a workload is marked as static content only, every WAF check (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`, `WAF-SENS`, `WAF-EXC-COUNT`, `WAF-EXC-BROAD`), `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable, `FW-NETLIST` rises to medium, and `FW-MISSING` recommends a Firewall with Deny or Drop rules by Network List only. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+
+## Consumption
+
+The Consumption tab and the traffic checks read the Azion GraphQL APIs as the signed-in user, through the same proxy:
+
+| Query | Path | Use |
+|---|---|---|
+| `accountingDetail` grouped by product and metric, one alias per month | `/v4/accounting/graphql` | Year-to-date table, tiles, monthly bars. Stock metrics (`*_rules`, `*_zones`, plan days) show the last month with data, not a sum; `cdn_requests` joins `application_requests` when their months do not overlap (same rules as the SA flow "Consumo Executivo v5") |
+| `workloadConsumptionMetrics` for Applications (`requests`, `waf_requests`), and `requests` with `isEdgeFirewallActive: true` | `/v4/consumption/graphql` | Protection coverage, `FW-TRAFFIC`, `WAF-COVERAGE` |
+
+A user without billing read access gets a message instead of the tab, and the scan skips the traffic checks. Coverage shows where the controls reach, not how well they block.
 
 ## Contract notice
 

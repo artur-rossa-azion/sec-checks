@@ -105,3 +105,19 @@ export function siteCheck(body) {
     body: JSON.stringify(body),
   })
 }
+
+/** POSTs a GraphQL query to an Azion API v4 path (accounting, consumption, metrics) as the signed-in user. */
+export async function graphql(path, query, variables) {
+  const route = ROUTES.find((r) => path.startsWith(r.prefix))
+  if (!route) throw new Error(`Unsupported API path: ${path}`)
+  const body = await request(route.base + path.slice(route.prefix.length), {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(variables ? { query, variables } : { query }),
+  })
+  if (Array.isArray(body?.errors) && body.errors.length && !body.data) {
+    const message = body.errors.map((e) => e?.message).filter(Boolean).join('; ') || 'GraphQL query failed'
+    throw new ApiError(message, /permission|forbidden|not allowed/i.test(message) ? 403 : 400)
+  }
+  return body?.data ?? {}
+}

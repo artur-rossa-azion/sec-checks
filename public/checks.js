@@ -7,6 +7,10 @@ const EXCEPTIONS_MEDIUM = 10
 const EXCEPTIONS_HIGH = 25
 const PROBE_POLLS = 8
 const PROBE_INTERVAL_MS = 2500
+// Traffic coverage: below MIN_TRAFFIC requests a share means little; FW_TRAFFIC_MIN leaves room for metric rounding.
+const MIN_TRAFFIC = 1000
+const FW_TRAFFIC_MIN = 0.95
+const WAF_COVERAGE_MIN = 0.5
 const CERT_WARN_DAYS = 30
 const CERT_HIGH_DAYS = 15
 const CERT_PLAN_DAYS = 60
@@ -21,6 +25,8 @@ export const BILLABLE = {
   'WAF-MODE': 'WAF',
   'WAF-SCOPE': 'WAF',
   'WAF-OFF': 'WAF',
+  'WAF-COVERAGE': 'WAF',
+  'FW-TRAFFIC': 'Firewall',
   'BOT-NONE': 'Bot Manager',
   'BOT-MODE': 'Bot Manager',
   'FW-MISSING': 'Firewall',
@@ -56,6 +62,8 @@ export const ACTIONS = {
   'WAF-MODE': 'Switch the WAF to Blocking',
   'WAF-SCOPE': 'Extend the WAF to every path',
   'WAF-OFF': 'Activate the inactive WAF rules',
+  'WAF-COVERAGE': 'Inspect the traffic the WAF does not reach',
+  'FW-TRAFFIC': 'Run every request through the Firewall',
   'WAF-EXC-COUNT': 'Review the WAF exceptions',
   'WAF-EXC-BROAD': 'Narrow the broad WAF exceptions',
   'WAF-SENS': 'Raise the lowest WAF sensitivities',
@@ -274,6 +282,21 @@ export const CHECKS = {
     recommendation:
       'Point the domain to the workload domain with a CNAME, or to Azion with an ANAME/ALIAS in Edge DNS. When the domain points straight to the origin, requests skip the Firewall, WAF and Bot Manager. Remove domains that are no longer used from the workload.',
   },
+  'WAF-COVERAGE': {
+    control: 'WAF',
+    severity: 'high',
+    title: 'Most traffic is not inspected by the WAF',
+    pass: 'Most traffic is inspected by the WAF',
+    recommendation:
+      'Compare the WAF rule criteria with the hosts and paths that receive traffic, and extend the rule to the dynamic ones (pages, APIs, login, search). Static files left out of the WAF on purpose also count as not inspected, so a share below 100% can be expected.',
+  },
+  'FW-TRAFFIC': {
+    control: 'Firewall',
+    severity: 'critical',
+    title: 'Traffic ran without the Firewall',
+    pass: 'All traffic ran through the Firewall',
+    recommendation: 'Check that every domain of the workload is in a deployment with an active Firewall. Traffic that reaches the workload outside it skips the WAF, rate limiting and Bot Manager.',
+  },
   'TLS-MIN': {
     control: 'TLS',
     severity: 'medium',
@@ -396,7 +419,7 @@ function isBroadException(e) {
 // Name or domain label that marks a workload serving only static content (assets, images, fonts, files).
 const STATIC_NAME = /(^|[.\-_\s])(statics?|estaticos?|assets?|cdn|imgs?|images?|imagens?|media|midia|files?|arquivos|fonts?|downloads?)\d*([.\-_\s]|$)/i
 // Checks that do not apply to a static-only workload: there is no user input to inspect or abuse.
-const STATIC_NOT_APPLICABLE = new Set(['WAF-MODULE', 'WAF-NONE', 'WAF-MODE', 'WAF-SCOPE', 'WAF-OFF', 'WAF-SENS', 'WAF-EXC-COUNT', 'WAF-EXC-BROAD', 'FW-RATE', 'BOT-NONE', 'BOT-MODE'])
+const STATIC_NOT_APPLICABLE = new Set(['WAF-MODULE', 'WAF-NONE', 'WAF-MODE', 'WAF-SCOPE', 'WAF-OFF', 'WAF-COVERAGE', 'WAF-SENS', 'WAF-EXC-COUNT', 'WAF-EXC-BROAD', 'FW-RATE', 'BOT-NONE', 'BOT-MODE'])
 // A static-only workload still needs a Firewall, but only to block at the edge: never WAF, rate limit or Bot Manager.
 const STATIC_RECOMMENDATION = {
   'FW-MISSING': 'Attach a Firewall to the workload deployment with Deny or Drop rules that match Network Lists of known bad sources. A static-only workload does not need WAF, rate limiting or Bot Manager.',
@@ -603,7 +626,7 @@ function externalText(ext, enabled) {
  * Creates a scanner that shares API lookups and origin probes across the workloads of one scan run.
  * scanWorkload(workload, emit) reports progress as { type: 'step', id, label, status, results?, error? } and { type: 'log', id, key, text }.
  */
-export function createScanner({ external = true, isStatic = null } = {}) {
+export function createScanner({ external = true, isStatic = null, coverage = null } = {}) {
   const cache = new Map()
   const probes = new Map()
 
@@ -615,6 +638,9 @@ export function createScanner({ external = true, isStatic = null } = {}) {
   const certificate = (id) =>
     memo(cache, `cert:${id}`, async () => (await getOptional(`/v4/workspace/tls/certificates/${id}`)) || (await getOptional(`/v4/digital_certificates/certificates/${id}`)))
   const v3Origins = (appId) => memo(cache, `v3org:${appId}`, () => getAllOptional(`/v3/edge_applications/${appId}/origins`))
+
+  // Traffic coverage is read once per scan run for every workload; null when the user cannot read consumption data.
+  const coverageOnce = () => memo(cache, 'coverage', async () => (typeof coverage === 'function' ? coverage().catch(() => null) : null))
 
   function probe(key, input, log) {
     if (probes.has(key)) log('Reusing the probe already run in this scan for another workload', 'reuse')
@@ -882,6 +908,38 @@ export function createScanner({ external = true, isStatic = null } = {}) {
           findings.push(finding('BOT-MODE', instRes, { status: 'inconclusive', title: 'Radware Bot Manager mode not confirmed', detail: 'The Azion API shows that the rule runs the Radware function, not whether it is in blocking or monitor mode. Confirm blocking in the Radware portal.' }))
         } else {
           findings.push(finding('BOT-MODE', instRes, { status: 'inconclusive', title: 'Bot Manager mode not confirmed', detail: `"${instRes.name}": ${best.kind.note || 'the instance args do not show the action'}. Check the JSON Args of the instance.` }))
+        }
+      })
+    }
+
+    if (typeof coverage === 'function') {
+      await step('Traffic coverage', async (log) => {
+        const cov = await coverageOnce()
+        if (!cov) return log('Consumption data not available for this user, so traffic coverage was not checked')
+        const row = cov.byWorkload.get(String(workload.id))
+        const days = cov.days || 30
+        if (!row || row.requests < MIN_TRAFFIC) return log(`${row ? row.requests.toLocaleString('en-US') : 'No'} requests in the last ${days} days, below ${MIN_TRAFFIC.toLocaleString('en-US')}: not evaluated`)
+        const pct = (v) => `${Math.round(v * 100)}%`
+        const total = row.requests.toLocaleString('en-US')
+        log(`Last ${days} days: ${total} requests · ${pct(row.firewallShare)} with the Firewall · ${pct(row.wafShare)} inspected by the WAF`)
+        const data = { requests: row.requests, firewall: row.firewall, waf: row.waf, days }
+        const missing = findings.find((f) => f.id === 'FW-MISSING' && f.status === 'fail')
+        if (missing) missing.detail = `${missing.detail ? `${missing.detail} ` : ''}${total} requests in the last ${days} days ran without a Firewall.`
+        else {
+          const without = row.requests - row.firewall
+          findings.push(
+            row.firewallShare < FW_TRAFFIC_MIN
+              ? finding('FW-TRAFFIC', wlRes, { title: `${pct(1 - row.firewallShare)} of the traffic ran without the Firewall`, detail: `${without.toLocaleString('en-US')} of ${total} requests in the last ${days} days.`, data })
+              : pass('FW-TRAFFIC', wlRes, { detail: `${pct(row.firewallShare)} of ${total} requests in the last ${days} days.`, data }),
+          )
+        }
+        const noWaf = findings.some((f) => f.id === 'WAF-NONE' && f.status === 'fail')
+        if (!noWaf) {
+          const share = row.wafShare
+          const detail = `The WAF inspected ${row.waf.toLocaleString('en-US')} of ${total} requests (${pct(share)}) in the last ${days} days.`
+          if (share === 0) findings.push(finding('WAF-COVERAGE', wlRes, { title: 'The WAF inspected no traffic', detail: `${detail} A WAF rule exists but no request reached it.`, data }))
+          else if (share < WAF_COVERAGE_MIN) findings.push(finding('WAF-COVERAGE', wlRes, { severity: 'medium', title: `The WAF inspected only ${pct(share)} of the traffic`, detail, data }))
+          else findings.push(pass('WAF-COVERAGE', wlRes, { detail, data }))
         }
       })
     }
