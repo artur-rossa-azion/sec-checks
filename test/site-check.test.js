@@ -55,7 +55,7 @@ describe('POST /api/site-check', () => {
     const body = await (await handle(post({ workloadId: 10 }))).json()
     const shop = body.domains.find((d) => d.host === 'shop.example.com')
     assert.equal(shop.http.status, 200)
-    assert.deepEqual(Object.keys(shop.http.headers).sort(), ['strict-transport-security', 'x-powered-by'])
+    assert.deepEqual(Object.keys(shop.http.headers).sort(), ['content-type', 'strict-transport-security', 'x-powered-by'])
     assert.equal(shop.dns.state, 'azion')
   })
 

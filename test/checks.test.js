@@ -37,6 +37,11 @@ describe('classifyBotInstance reads the mode from the JSON args', () => {
     assert.equal(kind.vendor, 'radware')
     assert.equal(kind.effective, '')
   })
+  test('a captcha companion named after Bot Manager is not Bot Manager', () => {
+    const kind = classifyBotInstance({ name: '[INI-1222] Bot Manager Advanced Test - Altcha Instance', args: { cookie_max_age: 300, cookie_secret: 'x' } }, { name: 'ALTCHA' })
+    assert.notEqual(kind.vendor, 'azion')
+  })
+  test('Bot Manager with empty args uses the default allow', () => assert.equal(classifyBotInstance({ name: 'Bot Manager', args: {} }, { name: 'Bot Manager' }).effective, 'allow'))
   test('unrelated functions are ignored', () => assert.equal(classifyBotInstance({ name: 'geo', args: { country: 'BR' } }, { name: 'geo-redirect' }).vendor, ''))
 })
 
@@ -84,6 +89,10 @@ describe('gradeHeaders uses the six-header scale', () => {
     assert.equal(g.grade, 'B')
   })
   test('nothing is D', () => assert.equal(gradeHeaders({}).grade, 'D'))
+  test('a JSON API is graded only on HSTS and nosniff', () => {
+    assert.equal(gradeHeaders({ 'content-type': 'application/json', 'strict-transport-security': 'max-age=1', 'x-content-type-options': 'nosniff' }).grade, 'A')
+    assert.equal(gradeHeaders({ 'content-type': 'application/json; charset=utf-8' }).grade, 'C')
+  })
   test('versioned Server and X-Powered-By leak, Azion Server does not', () => {
     assert.equal(gradeHeaders({ server: 'Apache/2.4.49', 'x-powered-by': 'PHP/8.1' }).leaks.length, 2)
     assert.equal(gradeHeaders({ server: 'Azion IMS' }).leaks.length, 0)

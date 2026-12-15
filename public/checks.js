@@ -372,7 +372,9 @@ export function classifyBotInstance(instance, fnDetail) {
   } catch {}
   const has = (k) => Object.prototype.hasOwnProperty.call(args, k)
   const radware = /radware|shield\s*-?\s*square/i.test(names) || /radware|shieldsquare/i.test(argsText)
-  const azion = !radware && (/bot[\s_-]*manager/i.test(names) || (has('action') && has('threshold')))
+  // A name with "Bot Manager" counts only with Bot Manager args (or none): companion functions such as a captcha share the name.
+  const botArgs = has('action') || has('threshold') || Object.keys(args).length === 0
+  const azion = !radware && ((/bot[\s_-]*manager/i.test(names) && botArgs) || (has('action') && has('threshold')))
   const out = { vendor: radware ? 'radware' : azion ? 'azion' : /bot/i.test(names) ? 'other' : '', action: '', effective: '', note: '' }
   if (out.vendor !== 'azion') return out
   const action = String(args.action ?? '').trim().toLowerCase()
@@ -442,12 +444,16 @@ export function certificateRisk(cert, now = Date.now()) {
   return { severity: null, days, managed, title: '' }
 }
 
-/** Grades the security headers of one response, A to D, by how many of the six graded headers are missing or weak. */
+/**
+ * Grades the security headers of one response, A to D, by how many of the six graded headers are missing or weak.
+ * A JSON answer is an API: browsers do not render it, so only HSTS and nosniff are graded (A, B or C).
+ */
 export function gradeHeaders(headers = {}) {
   const h = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v ?? '')]))
   const csp = h['content-security-policy'] || ''
   const frameAncestors = /frame-ancestors/i.test(csp)
-  const checks = [
+  const api = /json/i.test(h['content-type'] || '')
+  const all = [
     { header: 'Strict-Transport-Security', ok: /max-age=\d+/i.test(h['strict-transport-security'] || '') },
     { header: 'Content-Security-Policy', ok: !!csp && !/'unsafe-inline'|'unsafe-eval'|(^|[\s;])\*([\s;]|$)/i.test(csp) },
     { header: 'X-Frame-Options or frame-ancestors', ok: !!h['x-frame-options'] || frameAncestors },
@@ -455,10 +461,11 @@ export function gradeHeaders(headers = {}) {
     { header: 'Referrer-Policy', ok: !!h['referrer-policy'] },
     { header: 'Permissions-Policy', ok: !!h['permissions-policy'] },
   ]
+  const checks = api ? all.filter((c) => ['Strict-Transport-Security', 'X-Content-Type-Options'].includes(c.header)) : all
   const missing = checks.filter((c) => !c.ok).map((c) => c.header)
-  const grade = missing.length === 0 ? 'A' : missing.length <= 2 ? 'B' : missing.length <= 4 ? 'C' : 'D'
+  const grade = api ? ['A', 'B', 'C'][missing.length] : missing.length === 0 ? 'A' : missing.length <= 2 ? 'B' : missing.length <= 4 ? 'C' : 'D'
   const leaks = [h['x-powered-by'] && `X-Powered-By: ${h['x-powered-by']}`, h.server && /\d/.test(h.server) && !/^azion/i.test(h.server) && `Server: ${h.server}`].filter(Boolean)
-  return { grade, missing, leaks }
+  return { grade, missing, leaks, api }
 }
 
 function finding(id, resource, extra = {}) {
@@ -882,11 +889,16 @@ export function createScanner({ external = true, isStatic = null } = {}) {
 
           if (http.tls) findings.push(finding('TLS-CERT-HOST', res, { detail: `HTTPS request from Azion failed: ${http.reason}.` }))
           else if (http.status) findings.push(pass('TLS-CERT-HOST', res))
-          else findings.push(finding('TLS-CERT-HOST', res, { status: 'inconclusive', title: 'Domain did not answer', detail: `HTTPS request from Azion: ${http.reason || 'no answer'}. A Firewall rule that drops Azion addresses gives the same result.` }))
+          else {
+            const unresolved = /does not resolve/.test(http.reason || '')
+            const why = unresolved ? 'The domain has no DNS record, so there is no certificate to check.' : 'A Firewall rule that drops Azion addresses gives the same result.'
+            findings.push(finding('TLS-CERT-HOST', res, { status: 'inconclusive', title: unresolved ? 'Domain does not resolve' : 'Domain did not answer', detail: `HTTPS request from Azion: ${http.reason || 'no answer'}. ${why}` }))
+          }
 
           if (http.status >= 200 && http.status < 400) {
             const g = gradeHeaders(http.headers)
-            const gradeDetail = g.missing.length ? `Grade ${g.grade}. Missing or weak: ${g.missing.join(', ')}.` : 'Grade A.'
+            const scale = g.api ? ' (JSON API: only HSTS and nosniff graded)' : ''
+            const gradeDetail = g.missing.length ? `Grade ${g.grade}${scale}. Missing or weak: ${g.missing.join(', ')}.` : `Grade A${scale}.`
             findings.push(g.grade === 'A' ? pass('HDR-GRADE', res, { detail: gradeDetail }) : finding('HDR-GRADE', res, { severity: g.grade === 'B' ? 'low' : 'medium', title: `Security headers grade ${g.grade}`, detail: gradeDetail }))
             findings.push(check(g.leaks.length > 0, 'HDR-LEAK', res, { detail: g.leaks.join(' · ') }))
           } else if (http.status) {

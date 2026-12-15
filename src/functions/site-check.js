@@ -14,6 +14,7 @@ const HEADERS = [
   'permissions-policy',
   'server',
   'x-powered-by',
+  'content-type',
 ]
 const AZION_TARGET = /(^|\.)azion(edge|cdn)?\.(net|com|app)$|\.azion\./i
 const PRIVATE_IP = /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/
