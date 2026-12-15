@@ -103,7 +103,7 @@ Hardening score: it measures which protections are applied and how they are conf
 
 ## Static content
 
-A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect, so the app never recommends them there. When a workload is marked as static content only, every WAF check (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`, `WAF-SENS`, `WAF-EXC-COUNT`, `WAF-EXC-BROAD`), `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable, `FW-NETLIST` rises to medium, and `FW-MISSING` recommends a Firewall with Deny or Drop rules by Network List only. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect, so the app never recommends them there. When a workload is marked as static content only, every WAF check (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`, `WAF-SENS`, `WAF-EXC-COUNT`, `WAF-EXC-BROAD`), `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable, `FW-NETLIST` rises to medium, and `FW-MISSING` recommends a Firewall with Deny or Drop rules by Network List only. The mark is guessed from the workload's own domains, leaving out the Azion default domain: every one of them has to look static (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms), so one dynamic domain keeps the checks. The name decides only when the workload has no domain of its own. The user overrides it in the drawer.
 
 ## Account-wide checks
 
@@ -121,7 +121,7 @@ Run once per account, from "Check the account" in Insights › Overview and afte
 | `GOV-CERT-UNUSED` | low | Certificates no workload uses | workloads |
 | `GOV-IDLE` | low | Active workloads without requests in 30 days | consumption API |
 
-Unused configuration is skipped above 250 workloads and Firewalls, to keep the scan short.
+Unused configuration is skipped above 250 workloads and Firewalls, to keep the scan short. A read that fails (a deployment, the rules of a Firewall, a workload) makes the checks that depend on it inconclusive: a failed read never turns into "unused". A GraphQL answer with any error fails the whole query, even when it carries partial data, so a failed alias never reads as zero traffic.
 
 ## Pillars
 

@@ -111,6 +111,15 @@ test('looksStatic recognizes asset workloads by name or domain', () => {
   assert.equal(looksStatic('statistics'), false)
 })
 
+test('looksStatic needs every own domain to look static; the name decides only without own domains', () => {
+  assert.equal(looksStatic('loja-prod', ['www.loja.com.br', 'api.loja.com.br', 'cdn.loja.com.br']), false)
+  assert.equal(looksStatic('api-files', ['api.loja.com.br']), false)
+  assert.equal(looksStatic('site', ['cdn.loja.com.br', 'img.loja.com.br']), true)
+  assert.equal(looksStatic('static-site', ['abc123.map.azionedge.net']), true)
+  assert.equal(looksStatic('loja', ['cdn.loja.com.br', 'xyz.azion.app']), true)
+  assert.equal(looksStatic('assets', []), true)
+})
+
 test('checks that add consumption carry a contract notice, others do not', () => {
   assert.match(contractNotice('WAF-MODE'), /contract.*WAF.*reservation/)
   assert.match(contractNotice('BOT-NONE'), /Bot Manager and Functions/)

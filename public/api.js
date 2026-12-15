@@ -115,7 +115,9 @@ export async function graphql(path, query, variables) {
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify(variables ? { query, variables } : { query }),
   })
-  if (Array.isArray(body?.errors) && body.errors.length && !body.data) {
+  // Any error fails the whole query, even with partial data: an alias that failed comes back null, and a null read as
+  // zero traffic would raise false risks (no Firewall traffic, idle workloads).
+  if (Array.isArray(body?.errors) && body.errors.length) {
     const message = body.errors.map((e) => e?.message).filter(Boolean).join('; ') || 'GraphQL query failed'
     throw new ApiError(message, /permission|forbidden|not allowed/i.test(message) ? 403 : 400)
   }

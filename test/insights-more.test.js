@@ -131,6 +131,41 @@ describe('account-wide checks', () => {
     assert.match(by('GOV-IDLE').detail, /"old"/)
     assert.ok(!JSON.stringify(findings).includes('SECRET'))
   })
+
+  // Everything in use; one read answers 403. A failed read must never say a resource in use is unused.
+  const inUse = {
+    ...routes,
+    '/api/azion/workspace/workloads': { results: [{ id: 10, name: 'shop', active: true }] },
+    '/api/azion/workspace/workloads/10': { data: { id: 10, tls: { certificate: 77 } } },
+    '/api/azion/workspace/firewalls': { results: [{ id: 5, name: 'fw' }] },
+    '/api/azion/workspace/wafs': { results: [{ id: 2, name: 'used' }] },
+    '/api/azion/workspace/network_lists': { results: [{ id: 3, name: 'bad-ips' }] },
+    '/api/azion/workspace/tls/certificates': { results: [{ id: 77, name: 'in-use' }] },
+  }
+  const scanWith403 = async (failing) => {
+    globalThis.fetch = async (input) => {
+      const path = String(input).split('?')[0]
+      if (path === failing) return Response.json({ detail: 'forbidden' }, { status: 403 })
+      return inUse[path] ? Response.json(inUse[path]) : Response.json({}, { status: 404 })
+    }
+    const { findings } = await scanAccount({})
+    return Object.fromEntries(findings.filter((f) => f.id.startsWith('GOV-') && f.id !== 'GOV-FN-UNUSED').map((f) => [f.id, f.status]))
+  }
+  test('with every read answering, resources in use pass', async () => {
+    assert.deepEqual(await scanWith403(''), { 'GOV-ORPHAN': 'pass', 'GOV-NETLIST-UNUSED': 'pass', 'GOV-WAF-UNUSED': 'pass', 'GOV-CERT-UNUSED': 'pass' })
+  })
+  test('failed deployments read: orphan, Network List and WAF checks are inconclusive', async () => {
+    const s = await scanWith403('/api/azion/workspace/workloads/10/deployments')
+    assert.deepEqual([s['GOV-ORPHAN'], s['GOV-NETLIST-UNUSED'], s['GOV-WAF-UNUSED']], ['inconclusive', 'inconclusive', 'inconclusive'])
+  })
+  test('failed Firewall rules read: Network List and WAF checks are inconclusive', async () => {
+    const s = await scanWith403('/api/azion/workspace/firewalls/5/request_rules')
+    assert.deepEqual([s['GOV-ORPHAN'], s['GOV-NETLIST-UNUSED'], s['GOV-WAF-UNUSED']], ['pass', 'inconclusive', 'inconclusive'])
+  })
+  test('failed workload detail read: certificate check is inconclusive', async () => {
+    const s = await scanWith403('/api/azion/workspace/workloads/10')
+    assert.equal(s['GOV-CERT-UNUSED'], 'inconclusive')
+  })
 })
 
 test('pillar scores group controls and leave unevaluated pillars out', () => {

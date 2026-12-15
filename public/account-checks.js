@@ -108,6 +108,11 @@ function finding(id, resource, extra = {}) {
 
 const names = (items, n = 8) => `${items.slice(0, n).map((x) => `"${x.name || `#${x.id}`}"`).join(', ')}${items.length > n ? ` and ${items.length - n} more` : ''}`
 
+/** Inconclusive result when a read the check depends on failed: a failed read must never turn into "unused". */
+function notRead(id, what) {
+  return finding(id, ACCOUNT, { status: 'inconclusive', title: `${CHECKS[id].title}: not checked`, detail: `Could not read ${what}, so nothing is reported as unused.` })
+}
+
 async function pool(items, size, task) {
   const out = new Array(items.length)
   let i = 0
@@ -161,6 +166,8 @@ export async function scanAccount({ coverage = null, emit = () => {} } = {}) {
 
   if (workloads && (firewalls || applications) && workloads.length + (firewalls?.length || 0) <= MAX_CRAWL) {
     const deployments = await pool(workloads, 6, (w) => getAllOptional(`/v4/workspace/workloads/${w.id}/deployments`))
+    // A read that failed is not an empty list: without it nothing can be called unused.
+    const deploymentsFailed = deployments.filter((d) => d == null).length
     const usedFw = new Set()
     const usedApp = new Set()
     for (const list of deployments) for (const d of list || []) {
@@ -169,19 +176,25 @@ export async function scanAccount({ coverage = null, emit = () => {} } = {}) {
       if (idOf(a.application) != null) usedApp.add(String(idOf(a.application)))
     }
     const orphans = [...(firewalls || []).filter((f) => !usedFw.has(String(f.id))).map((f) => ({ ...f, kind: 'Firewall' })), ...(applications || []).filter((a) => !usedApp.has(String(a.id))).map((a) => ({ ...a, kind: 'Application' }))]
-    findings.push(orphans.length ? finding('GOV-ORPHAN', ACCOUNT, { title: `${orphans.length} Firewall(s) and Application(s) not used by any workload`, detail: names(orphans) + '.' }) : finding('GOV-ORPHAN', ACCOUNT, { status: 'pass' }))
+    if (deploymentsFailed) findings.push(notRead('GOV-ORPHAN', `${deploymentsFailed} workload deployment(s)`))
+    else findings.push(orphans.length ? finding('GOV-ORPHAN', ACCOUNT, { title: `${orphans.length} Firewall(s) and Application(s) not used by any workload`, detail: names(orphans) + '.' }) : finding('GOV-ORPHAN', ACCOUNT, { status: 'pass' }))
 
     // Network Lists and WAFs referenced by the rules of the Firewalls in use.
-    const rules = (await pool([...usedFw], 6, (id) => getAllOptional(`/v4/workspace/firewalls/${id}/request_rules`))).flat().filter(Boolean).filter((r) => r.active !== false)
+    const ruleLists = await pool([...usedFw], 6, (id) => getAllOptional(`/v4/workspace/firewalls/${id}/request_rules`))
+    const rulesFailed = ruleLists.filter((l) => l == null).length
+    const rules = ruleLists.flat().filter(Boolean).filter((r) => r.active !== false)
+    const usageUnknown = deploymentsFailed ? `${deploymentsFailed} workload deployment(s)` : rulesFailed ? `the rules of ${rulesFailed} Firewall(s)` : ''
     const usedWaf = new Set()
     for (const r of rules) for (const b of r.behaviors || []) if (/waf/.test(b?.type || '') && b.attributes?.waf_id != null) usedWaf.add(String(b.attributes.waf_id))
-    if (netlists) {
+    if (netlists && usageUnknown) findings.push(notRead('GOV-NETLIST-UNUSED', usageUnknown))
+    else if (netlists) {
       const usedList = new Set()
       for (const r of rules) for (const g of [].concat(r.criteria || [])) for (const c of [].concat(g || [])) if (/network/.test(c?.variable || '')) usedList.add(String(c.argument))
       const unused = netlists.filter((n) => n.active !== false && !usedList.has(String(n.id)))
       findings.push(unused.length ? finding('GOV-NETLIST-UNUSED', ACCOUNT, { title: `${unused.length} Network List(s) not used by any Firewall rule`, detail: names(unused) + '.' }) : finding('GOV-NETLIST-UNUSED', ACCOUNT, { status: 'pass' }))
     }
-    if (wafs) {
+    if (wafs && usageUnknown) findings.push(notRead('GOV-WAF-UNUSED', usageUnknown))
+    else if (wafs) {
       const unused = wafs.filter((w) => w.active !== false && !usedWaf.has(String(w.id)))
       findings.push(unused.length ? finding('GOV-WAF-UNUSED', ACCOUNT, { title: `${unused.length} WAF rule set(s) not applied by any Firewall`, detail: names(unused) + '.' }) : finding('GOV-WAF-UNUSED', ACCOUNT, { status: 'pass' }))
     }
@@ -192,9 +205,11 @@ export async function scanAccount({ coverage = null, emit = () => {} } = {}) {
 
   if (certs && workloads) {
     const details = await pool(workloads, 6, (w) => (w.tls ? Promise.resolve(w) : getOptional(`/v4/workspace/workloads/${w.id}`)))
+    const detailsFailed = details.filter((d) => d == null).length
     const used = new Set(details.filter(Boolean).map((w) => String(idOf(w.tls?.certificate))).filter((v) => v && v !== 'null' && v !== 'undefined'))
     const unused = certs.filter((c) => !used.has(String(c.id)))
-    findings.push(unused.length ? finding('GOV-CERT-UNUSED', ACCOUNT, { title: `${unused.length} certificate(s) not used by any workload`, detail: names(unused) + '.' }) : finding('GOV-CERT-UNUSED', ACCOUNT, { status: 'pass' }))
+    if (detailsFailed) findings.push(notRead('GOV-CERT-UNUSED', `${detailsFailed} workload(s)`))
+    else findings.push(unused.length ? finding('GOV-CERT-UNUSED', ACCOUNT, { title: `${unused.length} certificate(s) not used by any workload`, detail: names(unused) + '.' }) : finding('GOV-CERT-UNUSED', ACCOUNT, { status: 'pass' }))
   }
 
   const cov = typeof coverage === 'function' ? await coverage().catch(() => null) : null

@@ -451,9 +451,18 @@ const STATIC_RECOMMENDATION = {
   'FW-MISSING': 'Attach a Firewall to the workload deployment with Deny or Drop rules that match Network Lists of known bad sources. A static-only workload does not need WAF, rate limiting or Bot Manager.',
 }
 
-/** Guess, from the workload name and its domains, whether it serves only static content. Users can override it. */
+// Default domains Azion gives every workload; they say nothing about what the workload serves.
+const AZION_DEFAULT_DOMAIN = /\.(azion\.app|azionedge\.net|azioncdn\.net|azion\.net)$/i
+
+/**
+ * Guess whether a workload serves only static content. Users can override it. Every own domain has to look static: one
+ * dynamic domain is enough to keep the WAF, rate limit and Bot Manager checks. The name decides only when the workload
+ * has no domain of its own.
+ */
 export function looksStatic(name, domains = []) {
-  return [name, ...domains].some((v) => STATIC_NAME.test(String(v || '')))
+  const own = domains.map((d) => String(d || '').trim()).filter((d) => d && !AZION_DEFAULT_DOMAIN.test(d))
+  if (own.length) return own.every((d) => STATIC_NAME.test(d))
+  return STATIC_NAME.test(String(name || ''))
 }
 
 const BOT_MITIGATE = new Set(['deny', 'drop', 'redirect', 'custom_html', 'random_delay', 'hold_connection'])

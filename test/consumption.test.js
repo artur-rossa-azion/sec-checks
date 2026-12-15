@@ -88,3 +88,20 @@ test('coverageSplit: three parts that add up, rounding gaps under 0.5% are not t
   assert.equal(gap.waf, 800000, 'WAF never exceeds the traffic that ran through the Firewall')
   assert.equal(gap.firewallOnly, 0)
 })
+
+test('a GraphQL answer with errors fails even with partial data, so a null alias never reads as zero traffic', async () => {
+  const { loadCoverage } = await import('../public/consumption.js')
+  const realFetch = globalThis.fetch
+  try {
+    // Only the firewall alias failed: before, firewallShare read 0 and raised a false critical FW-TRAFFIC.
+    globalThis.fetch = async () => Response.json({ data: { all: [{ workloadId: '10', metricName: 'requests', total: 5000 }], firewall: null }, errors: [{ message: 'timeout on firewall' }] })
+    await assert.rejects(loadCoverage(NOW), /timeout on firewall/)
+    // Both aliases null: before, coverage came back empty and GOV-IDLE called every active workload idle.
+    globalThis.fetch = async () => Response.json({ data: { all: null, firewall: null }, errors: [{ message: 'internal error' }] })
+    await assert.rejects(loadCoverage(NOW), /internal error/)
+    globalThis.fetch = async () => Response.json({ data: { all: [{ workloadId: '10', metricName: 'requests', total: 5000 }], firewall: [{ workloadId: '10', total: 5000 }] } })
+    assert.equal((await loadCoverage(NOW)).rows.length, 1)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
