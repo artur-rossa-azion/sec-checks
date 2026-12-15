@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { yearMonths, consolidateAccounting, projectMonth, coverageRows, accountingCsv, accountingQuery } from '../public/consumption.js'
+import { yearMonths, consolidateAccounting, projectMonth, coverageRows, accountingCsv, accountingQuery, coverageSplit } from '../public/consumption.js'
 import { compact } from '../public/consumption-view.js'
 
 const NOW = new Date(2026, 11, 15, 12) // 15 Dec 2026, local time
@@ -73,5 +73,18 @@ test('compact numbers: counts with k, M, B; GB steps up to TB and PB', () => {
   assert.equal(compact(10322.5, 'GB'), '10.3 TB')
   assert.equal(compact(512, 'GB'), '512 GB')
   assert.equal(compact(2500000, 'GB'), '2.50 PB')
+  assert.equal(compact(9999000), '10.0M')
+  assert.equal(compact(99960000), '100M')
   assert.equal(compact(null), '—')
+})
+
+test('coverageSplit: three parts that add up, rounding gaps under 0.5% are not traffic without Firewall', () => {
+  const s = coverageSplit({ requests: 401000000, firewall: 400990000, waf: 133000000 })
+  assert.equal(s.noFirewall, 0, '10k of 401M is rounding')
+  assert.equal(s.exactNoFirewall, 10000)
+  assert.equal(s.waf + s.firewallOnly + s.noFirewall, s.total)
+  const gap = coverageSplit({ requests: 1000000, firewall: 800000, waf: 900000 })
+  assert.equal(gap.noFirewall, 200000)
+  assert.equal(gap.waf, 800000, 'WAF never exceeds the traffic that ran through the Firewall')
+  assert.equal(gap.firewallOnly, 0)
 })

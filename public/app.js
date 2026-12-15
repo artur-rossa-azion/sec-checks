@@ -374,6 +374,7 @@ function renderConsumptionPage() {
   return renderConsumption(c, {
     onLoad: loadConsumption,
     onMetric: (metric) => ((state.consumption = { ...state.consumption, metric }), render()),
+    onFilter: (coverageFilter) => ((state.consumption = { ...state.consumption, coverageFilter }), render()),
     onOpenWorkload: (id) => openDrawer(Number(id)),
     workloadName: (id) => workloadById(Number(id))?.name || null,
     isStatic: (id) => {

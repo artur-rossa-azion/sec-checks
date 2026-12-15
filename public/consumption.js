@@ -168,3 +168,20 @@ export function accountingCsv({ rows, months }) {
   for (const r of rows) lines.push([r.product, r.metric, r.unit, r.aggregation, r.total, ...months.map((m) => r.months[m.key] ?? '')].map(cell).join(';'))
   return '﻿' + lines.join('\r\n')
 }
+
+// Below this share, a gap between total and Firewall requests is metric rounding, not traffic outside the Firewall.
+export const COVERAGE_NOISE = 0.005
+
+/**
+ * Splits a workload traffic into three parts that add up to its requests: inspected by the WAF, through the Firewall
+ * without WAF inspection, and without the Firewall. A gap under COVERAGE_NOISE is shown as none (the exact value is kept).
+ */
+export function coverageSplit(row) {
+  const total = Math.max(0, row.requests || 0)
+  if (!total) return { total: 0, waf: 0, firewallOnly: 0, noFirewall: 0, exactNoFirewall: 0 }
+  const firewall = Math.min(total, Math.max(0, row.firewall || 0))
+  const exactNoFirewall = total - firewall
+  const noFirewall = exactNoFirewall / total < COVERAGE_NOISE ? 0 : exactNoFirewall
+  const waf = Math.min(total - noFirewall, Math.max(0, row.waf || 0))
+  return { total, waf, firewallOnly: total - noFirewall - waf, noFirewall, exactNoFirewall }
+}

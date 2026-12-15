@@ -783,3 +783,21 @@
 
 /* Header nav: the current page, as the kit marks hover. */
 .azc-header__nav a[aria-current='page'] { box-shadow: inset 0 -2px 0 var(--brand-orange); }
+
+/* Coverage: one bar per workload, three parts of its traffic. */
+.part--waf { background: var(--status-success); }
+.part--firewallOnly { background: var(--text-muted); }
+.part--noFirewall { background: var(--status-danger); }
+.cov { display: flex; flex-direction: column; }
+.cov__row { display: grid; grid-template-columns: minmax(180px, 2fr) 64px minmax(160px, 3fr) minmax(170px, 1.6fr); align-items: center; gap: var(--space-4); padding: var(--space-3) 0; border-top: 1px solid var(--surface-border); }
+.cov__name { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.cov__name .link-btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cov__total { text-align: right; color: var(--text-secondary); }
+.cov__bar { display: flex; gap: 2px; height: 10px; border-radius: var(--radius-full); overflow: hidden; background: var(--surface-hover); }
+.cov__bar span { display: block; min-width: 3px; }
+.cov__note { font-size: 13px; color: var(--text-secondary); }
+.cov__note--risk, .cov__risk { color: var(--status-danger); }
+.cov__summary strong { font-weight: 600; color: var(--text-primary); }
+.cov__summary .cov__risk { color: var(--status-danger); }
+@media (max-width: 720px) { .cov__row { grid-template-columns: 1fr 56px; } .cov__bar, .cov__note { grid-column: 1 / -1; } }
+@media print { .part--waf, .part--firewallOnly, .part--noFirewall { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
