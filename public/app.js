@@ -1,5 +1,5 @@
 import { getAll, getOptional, getPage } from './api.js'
-import { createScanner, SEVERITIES, workloadDomains } from './checks.js'
+import { createScanner, SEVERITIES, workloadDomains, looksStatic } from './checks.js'
 import * as store from './store.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
@@ -245,11 +245,11 @@ function renderToolbar() {
         store.saveSettings(state.settings)
       },
     }),
-    el('span', { text: 'External origin probe' }),
+    el('span', { text: 'External checks' }),
   ])
   return el('div', { class: 'toolbar' }, [
     search,
-    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion.' })]),
+    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion, and workload domains to dns.google to check where they point.' })]),
   ])
 }
 
@@ -376,7 +376,7 @@ async function scan(ids) {
   if (location.hash === '#report') location.hash = ''
   render()
   document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  const scanner = createScanner({ external: state.settings.external })
+  const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains) })
   const queue = [...targets]
 
   async function worker() {
@@ -412,6 +412,40 @@ async function scan(ids) {
   if (done) toast(`Scanned ${done} workload${done === 1 ? '' : 's'}.`, state.run.failed ? 'warn' : 'success')
 }
 
+const CHECK_TITLE = (f) => f.title.replace(/ \(not applicable to static content\)$/, '')
+
+/** The user's choice wins; without one, the workload name and domains decide. */
+function isStaticWorkload(w, domains = workloadDomains(w)) {
+  const choice = store.staticChoice(w.id)
+  return choice ?? looksStatic(w.name, domains)
+}
+
+function staticToggle(w) {
+  const choice = store.staticChoice(w.id)
+  const guessed = looksStatic(w.name, workloadDomains(w))
+  const note =
+    choice == null
+      ? guessed
+        ? 'Detected from the name. WAF, rate limit and Bot Manager checks do not apply.'
+        : 'Mark it when the workload serves only static files (images, CSS, JS, fonts, downloads).'
+      : 'Set by you. Applies from the next scan.'
+  return el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
+    el('label', { class: 'azc-check' }, [
+      el('input', {
+        type: 'checkbox',
+        checked: isStaticWorkload(w),
+        onChange: (e) => {
+          // Going back to the guess clears the choice, so a later rename is picked up again.
+          store.setStaticChoice(w.id, e.target.checked === guessed ? null : e.target.checked)
+          renderDrawer()
+        },
+      }),
+      el('span', { text: 'Static content only' }),
+    ]),
+    el('span', { class: 'toolbar__note', text: note }),
+  ])
+}
+
 function findingCard(f) {
   return el('div', { class: 'azc-card azc-card--compact finding' }, [
     el('div', { class: 'azc-row' }, [f.status === 'fail' ? severityTag(f.severity) : statusTag(f.status), el('span', { class: 'azc-tag', text: f.control })]),
@@ -439,7 +473,7 @@ function renderDrawer() {
   )
 
   if (!last) {
-    drawerBody.replaceChildren(el('div', { class: 'azc-empty' }, [el('span', { text: 'This workload has not been scanned yet.' })]))
+    drawerBody.replaceChildren(staticToggle(w), el('div', { class: 'azc-empty' }, [el('span', { text: 'This workload has not been scanned yet.' })]))
     return
   }
 
@@ -448,8 +482,10 @@ function renderDrawer() {
   const open = last.findings.filter((f) => f.status === 'fail').sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity))
   const inconclusive = last.findings.filter((f) => f.status === 'inconclusive')
   const passed = last.findings.filter((f) => f.status === 'pass')
+  const notApplicable = last.findings.filter((f) => f.status === 'not_applicable')
 
   drawerBody.replaceChildren(
+    staticToggle(w),
     el('div', { class: 'score-row' }, [
       el('span', { class: 'azc-metric', text: String(last.summary.score) }),
       el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
@@ -467,6 +503,7 @@ function renderDrawer() {
       : null,
     section(`Open risks (${open.length})`, open.length ? open.map(findingCard) : el('p', { class: 'finding__text', text: 'No open risks.' })),
     inconclusive.length ? section(`Inconclusive (${inconclusive.length})`, inconclusive.map(findingCard)) : null,
+    notApplicable.length ? section(`Not applicable (${notApplicable.length})`, el('ul', { class: 'pass-list' }, notApplicable.map((f) => el('li', { text: `${CHECK_TITLE(f)} · ${f.resource.name}` })))) : null,
     section(`Passed (${passed.length})`, el('ul', { class: 'pass-list' }, passed.map((f) => el('li', { text: `${f.title} · ${f.resource.name}` })))),
     section(
       'History',

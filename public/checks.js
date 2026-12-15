@@ -1,4 +1,4 @@
-import { getOne, getOptional, getAll, getAllOptional, startProbe, probeResult } from './api.js'
+import { getOne, getOptional, getAll, getAllOptional, startProbe, probeResult, siteCheck } from './api.js'
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low']
 export const WEIGHTS = { critical: 25, high: 10, medium: 5, low: 2 }
@@ -7,6 +7,9 @@ const EXCEPTIONS_MEDIUM = 10
 const EXCEPTIONS_HIGH = 25
 const PROBE_POLLS = 8
 const PROBE_INTERVAL_MS = 2500
+const CERT_WARN_DAYS = 30
+const CERT_HIGH_DAYS = 15
+const CERT_PLAN_DAYS = 60
 
 /** Every risk the scanner reports, keyed by check id. Severity may be overridden per finding. */
 export const CHECKS = {
@@ -135,6 +138,81 @@ export const CHECKS = {
     recommendation:
       'Install Bot Manager and run it from Firewall rules on critical endpoints (login, sign-up, password recovery, search, checkout, public APIs) with block actions for malicious bots.',
   },
+  'BOT-MODE': {
+    control: 'Bot Manager',
+    severity: 'high',
+    title: 'Bot Manager only observes',
+    pass: 'Bot Manager mitigates malicious bots',
+    recommendation:
+      'Set the action in the JSON Args of the Bot Manager function instance to deny, drop, redirect (with redirect_to), custom_html (with custom_html), random_delay or hold_connection, with a threshold. With allow, or without an action, the function only scores and logs requests.',
+  },
+  'FW-ORDER-ALL': {
+    control: 'Firewall',
+    severity: 'critical',
+    title: 'A rule blocks every request',
+    pass: 'No rule blocks every request',
+    recommendation:
+      'Add a restrictive criterion (path, network list, method, country) to the Deny, Drop or custom response rule, or deactivate it. Rules run in order and a terminal behavior ends the request.',
+  },
+  'FW-ORDER-DEAD': {
+    control: 'Firewall',
+    severity: 'high',
+    title: 'Active rules never run',
+    pass: 'Every active rule can run',
+    recommendation: 'Move the rules that must run above the rule that blocks every request, or fix that rule. Rules after it never run, so their WAF, rate limit or Bot Manager do not protect anything.',
+  },
+  'FW-COND': {
+    control: 'Firewall',
+    severity: 'medium',
+    title: 'Rule condition that is probably never true',
+    pass: 'Rule conditions match the expected variables',
+    recommendation: 'Compare host names with the Host variable (${host}), not with the URI. As written, the rule is not applied.',
+  },
+  'WAF-OFF': {
+    control: 'WAF',
+    severity: 'high',
+    title: 'WAF rule exists but is inactive',
+    pass: 'Every WAF rule is active',
+    recommendation: 'Activate the Firewall rule that applies the WAF, or delete it if it was replaced. An inactive rule inspects nothing.',
+  },
+  'TLS-CERT-EXP': {
+    control: 'TLS',
+    severity: 'medium',
+    title: 'Certificate close to expiry',
+    pass: 'Certificate valid for more than 60 days or renewed automatically',
+    recommendation:
+      'Renew the certificate before it expires and update it on the workload, or move the domain to a certificate that Azion renews automatically (Let\'s Encrypt). An expired certificate makes browsers block the site.',
+  },
+  'TLS-CERT-HOST': {
+    control: 'TLS',
+    severity: 'high',
+    title: 'Invalid certificate presented on the domain',
+    pass: 'Valid certificate presented on the domain',
+    recommendation: 'Attach to the workload a certificate whose names cover this domain, with the full chain, and check that it has not expired. Browsers and API clients refuse the connection.',
+  },
+  'HDR-GRADE': {
+    control: 'Security headers',
+    severity: 'medium',
+    title: 'Security headers missing',
+    pass: 'Security headers in place',
+    recommendation:
+      'Add the missing headers with an Application rule (Add Response Header) or in the origin: Strict-Transport-Security with max-age, Content-Security-Policy without unsafe-inline or unsafe-eval, X-Frame-Options or frame-ancestors, X-Content-Type-Options: nosniff, Referrer-Policy and Permissions-Policy.',
+  },
+  'HDR-LEAK': {
+    control: 'Security headers',
+    severity: 'low',
+    title: 'Response headers reveal the technology stack',
+    pass: 'Response headers do not reveal versions',
+    recommendation: 'Remove X-Powered-By and versioned Server headers with an Application rule (Filter Response Header) or in the origin. Automated reconnaissance uses them to pick exploits.',
+  },
+  'DNS-AZION': {
+    control: 'Attack surface',
+    severity: 'high',
+    title: 'Domain does not point to Azion',
+    pass: 'Domain points to Azion',
+    recommendation:
+      'Point the domain to the workload domain with a CNAME, or to Azion with an ANAME/ALIAS in Edge DNS. When the domain points straight to the origin, requests skip the Firewall, WAF and Bot Manager. Remove domains that are no longer used from the workload.',
+  },
   'TLS-MIN': {
     control: 'TLS',
     severity: 'medium',
@@ -254,6 +332,135 @@ function isBroadException(e) {
   return false
 }
 
+// Name or domain label that marks a workload serving only static content (assets, images, fonts, files).
+const STATIC_NAME = /(^|[.\-_\s])(statics?|estaticos?|assets?|cdn|imgs?|images?|imagens?|media|midia|files?|arquivos|fonts?|downloads?)\d*([.\-_\s]|$)/i
+// Checks that do not apply to a static-only workload: there is no user input to inspect or abuse.
+const STATIC_NOT_APPLICABLE = new Set(['WAF-NONE', 'WAF-MODE', 'WAF-SCOPE', 'FW-RATE', 'BOT-NONE', 'BOT-MODE'])
+
+/** Guess, from the workload name and its domains, whether it serves only static content. Users can override it. */
+export function looksStatic(name, domains = []) {
+  return [name, ...domains].some((v) => STATIC_NAME.test(String(v || '')))
+}
+
+const BOT_MITIGATE = new Set(['deny', 'drop', 'redirect', 'custom_html', 'random_delay', 'hold_connection'])
+
+function parseArgs(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return {}
+}
+
+/**
+ * Classifies a firewall function instance. vendor is azion (Azion Bot Manager, recognized by name or by the
+ * action and threshold args), radware (Radware or ShieldSquare) or ''. effective is mitigate, allow or unknown for Azion;
+ * the mode of Radware is not exposed by the Azion API.
+ */
+export function classifyBotInstance(instance, fnDetail) {
+  const own = parseArgs(instance?.args ?? instance?.json_args)
+  const args = { ...parseArgs(fnDetail?.default_args ?? fnDetail?.json_args), ...own }
+  const names = `${instance?.name || ''} ${fnDetail?.name || ''}`
+  let argsText = ''
+  try {
+    argsText = JSON.stringify(own)
+  } catch {}
+  const has = (k) => Object.prototype.hasOwnProperty.call(args, k)
+  const radware = /radware|shield\s*-?\s*square/i.test(names) || /radware|shieldsquare/i.test(argsText)
+  const azion = !radware && (/bot[\s_-]*manager/i.test(names) || (has('action') && has('threshold')))
+  const out = { vendor: radware ? 'radware' : azion ? 'azion' : /bot/i.test(names) ? 'other' : '', action: '', effective: '', note: '' }
+  if (out.vendor !== 'azion') return out
+  const action = String(args.action ?? '').trim().toLowerCase()
+  const threshold = args.threshold ?? args.threshold_score
+  if (!action || action === 'allow') Object.assign(out, { action: 'allow', effective: 'allow', note: action ? 'action allow' : 'no action in the args, so the function uses allow' })
+  else if (action === 'redirect' && typeof args.redirect_to !== 'string') Object.assign(out, { action, effective: 'allow', note: 'redirect without redirect_to, so the function uses allow' })
+  else if (action === 'custom_html' && typeof args.custom_html !== 'string') Object.assign(out, { action, effective: 'allow', note: 'custom_html without the HTML, so the function uses allow' })
+  else if (BOT_MITIGATE.has(action)) Object.assign(out, { action, effective: 'mitigate', note: `action ${action}` })
+  else Object.assign(out, { action, effective: 'unknown', note: `action "${action}" not recognized` })
+  if (out.effective === 'mitigate') {
+    if (threshold === undefined || threshold === null || threshold === '' || !Number.isFinite(Number(threshold))) Object.assign(out, { effective: 'unknown', note: `${out.note}, no threshold in the args` })
+    else out.note += `, threshold ${threshold}`
+  }
+  return out
+}
+
+const TERMINAL = /^(deny|drop)$|custom_response/
+
+function isTerminal(rule) {
+  return (rule.behaviors || []).some((b) => TERMINAL.test(b?.type || ''))
+}
+
+// Stricter than the WAF scope test: "exists" on a header or cookie narrows the rule, so it is not a block-all.
+function matchesEverything(rule) {
+  const groups = conditions(rule)
+  const broad = (c) => (c?.operator === 'exists' ? URI_VARIABLES.test(c.variable || '') : isBroadCondition(c))
+  return groups.length === 0 || groups.some((group) => group.every((c) => broad(c) || isStaticExclusion(c)))
+}
+
+/** Finds the first active rule that ends every request, and the active rules after it, which never run. */
+export function ruleOrder(sorted) {
+  const index = sorted.findIndex((r) => isTerminal(r) && matchesEverything(r))
+  if (index < 0) return { blockAll: null, dead: [] }
+  return { blockAll: sorted[index], dead: sorted.slice(index + 1) }
+}
+
+const URI_ONLY = /\$\{?(uri|request_uri|request|args|query_string)\}?/
+const HOST_LIKE = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|app|dev|br|com\.br|net\.br|org\.br|gov\.br)$/i
+
+/** Conditions that compare the URI or query with a host name, which never matches. */
+export function oddConditions(rule, domains = []) {
+  const own = new Set(domains.map((d) => String(d).toLowerCase()))
+  return conditions(rule)
+    .flat()
+    .filter((c) => {
+      if (!URI_ONLY.test(c?.variable || '') || !['is_equal', 'starts_with', 'is_not_equal'].includes(c?.operator)) return false
+      const arg = String(c.argument ?? '').trim().toLowerCase().replace(/^https?:\/\//, '')
+      return own.has(arg) || HOST_LIKE.test(arg)
+    })
+}
+
+/** Severity of a certificate attached to a workload, following the Firewall Assessment rule. null means pass. */
+export function certificateRisk(cert, now = Date.now()) {
+  const validity = cert?.validity || cert?.valid_until || cert?.not_after || null
+  const at = validity ? new Date(validity).getTime() : NaN
+  const days = Number.isFinite(at) ? Math.floor((at - now) / 864e5) : null
+  const status = String(cert?.status || '').toLowerCase()
+  const managed = !!cert?.managed || /let'?s.?encrypt/i.test(`${cert?.issuer || ''} ${cert?.certificate_type || ''} ${cert?.authority || ''}`)
+  if ((days !== null && days < 0) || /expired/.test(status)) return { severity: 'high', days, managed, title: 'Certificate expired' }
+  if (days !== null && days <= CERT_WARN_DAYS) {
+    const title = `Certificate expires in ${days} day${days === 1 ? '' : 's'}`
+    if (managed) return { severity: 'low', days, managed, title: `${title} (automatic renewal)` }
+    return { severity: days <= CERT_HIGH_DAYS ? 'high' : 'medium', days, managed, title }
+  }
+  if (/pending|challenge|fail/.test(status)) return { severity: 'medium', days, managed, title: `Certificate ${status}` }
+  if (days !== null && days <= CERT_PLAN_DAYS && !managed) return { severity: 'low', days, managed, title: `Certificate expires in ${days} days` }
+  return { severity: null, days, managed, title: '' }
+}
+
+/** Grades the security headers of one response, A to D, by how many of the six graded headers are missing or weak. */
+export function gradeHeaders(headers = {}) {
+  const h = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v ?? '')]))
+  const csp = h['content-security-policy'] || ''
+  const frameAncestors = /frame-ancestors/i.test(csp)
+  const checks = [
+    { header: 'Strict-Transport-Security', ok: /max-age=\d+/i.test(h['strict-transport-security'] || '') },
+    { header: 'Content-Security-Policy', ok: !!csp && !/'unsafe-inline'|'unsafe-eval'|(^|[\s;])\*([\s;]|$)/i.test(csp) },
+    { header: 'X-Frame-Options or frame-ancestors', ok: !!h['x-frame-options'] || frameAncestors },
+    { header: 'X-Content-Type-Options', ok: /nosniff/i.test(h['x-content-type-options'] || '') },
+    { header: 'Referrer-Policy', ok: !!h['referrer-policy'] },
+    { header: 'Permissions-Policy', ok: !!h['permissions-policy'] },
+  ]
+  const missing = checks.filter((c) => !c.ok).map((c) => c.header)
+  const grade = missing.length === 0 ? 'A' : missing.length <= 2 ? 'B' : missing.length <= 4 ? 'C' : 'D'
+  const leaks = [h['x-powered-by'] && `X-Powered-By: ${h['x-powered-by']}`, h.server && /\d/.test(h.server) && !/^azion/i.test(h.server) && `Server: ${h.server}`].filter(Boolean)
+  return { grade, missing, leaks }
+}
+
 function finding(id, resource, extra = {}) {
   const check = CHECKS[id]
   const status = extra.status || 'fail'
@@ -276,12 +483,12 @@ const check = (failed, id, resource, extra = {}) => (failed ? finding(id, resour
 
 /** Score is the severity-weighted share of evaluated checks that passed, so each fix moves it. */
 export function summarize(findings) {
-  const counts = { critical: 0, high: 0, medium: 0, low: 0, pass: 0, inconclusive: 0 }
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, pass: 0, inconclusive: 0, not_applicable: 0 }
   let passed = 0
   let evaluated = 0
   for (const f of findings) {
-    if (f.status === 'inconclusive') {
-      counts.inconclusive++
+    if (f.status === 'inconclusive' || f.status === 'not_applicable') {
+      counts[f.status]++
       continue
     }
     const weight = WEIGHTS[f.severity] || 0
@@ -320,7 +527,7 @@ function externalText(ext, enabled) {
  * Creates a scanner that shares API lookups and origin probes across the workloads of one scan run.
  * scanWorkload(workload, emit) reports progress as { type: 'step', id, label, status, results?, error? } and { type: 'log', id, key, text }.
  */
-export function createScanner({ external = true } = {}) {
+export function createScanner({ external = true, isStatic = null } = {}) {
   const cache = new Map()
   const probes = new Map()
 
@@ -328,6 +535,9 @@ export function createScanner({ external = true } = {}) {
   const wafExceptions = (id) => memo(cache, `wafexc:${id}`, () => getAllOptional(`/v4/workspace/wafs/${id}/exceptions`))
   const connector = (id) => memo(cache, `conn:${id}`, () => getOptional(`/v4/workspace/connectors/${id}`))
   const fn = (id) => memo(cache, `fn:${id}`, () => getOptional(`/v4/workspace/functions/${id}`))
+  // API v4 has served certificates under both paths; the first that answers wins.
+  const certificate = (id) =>
+    memo(cache, `cert:${id}`, async () => (await getOptional(`/v4/workspace/tls/certificates/${id}`)) || (await getOptional(`/v4/digital_certificates/certificates/${id}`)))
   const v3Origins = (appId) => memo(cache, `v3org:${appId}`, () => getAllOptional(`/v3/edge_applications/${appId}/origins`))
 
   function probe(key, input, log) {
@@ -429,6 +639,28 @@ export function createScanner({ external = true } = {}) {
         return d
       })) || workload
     const domains = workloadDomains(detail)
+    const staticOnly = typeof isStatic === 'function' ? !!isStatic(workload, domains) : false
+
+    await step('Certificate', async (log) => {
+      const raw = detail.tls?.certificate
+      const certId = idOf(raw)
+      if (certId == null || certId === '' || certId === 0) return log('Azion default certificate, renewed by Azion')
+      if (!/^\d+$/.test(String(certId))) return log(`Certificate: ${certId}, managed by Azion`)
+      const cert = await certificate(certId)
+      const certRes = { type: 'certificate', id: certId, name: cert?.name || `Certificate #${certId}` }
+      if (!cert) {
+        log(`Certificate #${certId} could not be read`)
+        return findings.push(finding('TLS-CERT-EXP', certRes, { status: 'inconclusive', title: 'Certificate validity not checked', detail: 'The signed-in user cannot read this certificate.' }))
+      }
+      const risk = certificateRisk(cert)
+      const validity = cert.validity || cert.valid_until || cert.not_after
+      log(`${certRes.name}: valid until ${validity ? String(validity).slice(0, 10) : 'not reported'}${risk.managed ? ' · renewed automatically' : ''}`)
+      if (risk.days === null && !risk.severity) {
+        return findings.push(finding('TLS-CERT-EXP', certRes, { status: 'inconclusive', title: 'Certificate validity not reported', detail: 'The API did not return the expiry date.' }))
+      }
+      const detailText = `Valid until ${String(validity || '-').slice(0, 10)}${risk.days !== null ? ` (${risk.days} days)` : ''}. Used by this workload${domains.length ? ` (${domains.slice(0, 3).join(', ')}${domains.length > 3 ? '…' : ''})` : ''}.`
+      findings.push(risk.severity ? finding('TLS-CERT-EXP', certRes, { severity: risk.severity, title: risk.title, detail: detailText }) : pass('TLS-CERT-EXP', certRes, { detail: detailText }))
+    })
 
     const { appId = null, fwId = null } =
       (await step('Deployment', async (log) => {
@@ -459,8 +691,10 @@ export function createScanner({ external = true } = {}) {
 
       const rules =
         (await step('Firewall rules', async (log) => {
-          const list = activeRules(await getAll(`/v4/workspace/firewalls/${fwId}/request_rules`))
+          const all = await getAll(`/v4/workspace/firewalls/${fwId}/request_rules`)
+          const list = activeRules(all)
           const wafRules = behaviorsOf(list, 'set_waf', 'set_waf_ruleset')
+          const inactiveWaf = behaviorsOf(all.filter((r) => r.active === false), 'set_waf', 'set_waf_ruleset')
           log(`${list.length} active rules · ${wafRules.length} apply a WAF · ${behaviorsOf(list, 'set_rate_limit').length} rate limit`)
           findings.push(check(wafRules.length === 0, 'WAF-NONE', fwRes))
           for (const { rule, behavior } of wafRules) {
@@ -479,8 +713,35 @@ export function createScanner({ external = true } = {}) {
               }),
             )
           }
+          if (inactiveWaf.length || wafRules.length) {
+            const names = inactiveWaf.map(({ rule }) => `"${rule.name || `Rule #${rule.id}`}"`)
+            findings.push(check(inactiveWaf.length > 0, 'WAF-OFF', fwRes, { detail: `Inactive rule${names.length === 1 ? '' : 's'} applying a WAF: ${names.join(', ')}.` }))
+          }
           findings.push(check(behaviorsOf(list, 'set_rate_limit').length === 0, 'FW-RATE', fwRes))
-          findings.push(check(!list.some((r) => usesNetworkList(r) && (r.behaviors || []).some((b) => ['deny', 'drop'].includes(b?.type))), 'FW-NETLIST', fwRes))
+          // A static-only workload relies on blocking at the edge, so blocking by network list weighs more there.
+          findings.push(
+            check(!list.some((r) => usesNetworkList(r) && (r.behaviors || []).some((b) => ['deny', 'drop'].includes(b?.type))), 'FW-NETLIST', fwRes, staticOnly ? { severity: 'medium' } : {}),
+          )
+
+          const { blockAll, dead } = ruleOrder(list)
+          if (list.length) {
+            findings.push(
+              check(!!blockAll, 'FW-ORDER-ALL', fwRes, {
+                detail: blockAll ? `Rule "${blockAll.name || `Rule #${blockAll.id}`}" (${(blockAll.behaviors || []).map((b) => b.type).join(', ')}) ${describeCriteria(blockAll) ? `runs when ${describeCriteria(blockAll)}` : 'has no criteria'}.` : '',
+              }),
+            )
+          }
+          if (dead.length) {
+            const names = dead.slice(0, 5).map((r) => `"${r.name || `Rule #${r.id}`}"`).join(', ')
+            findings.push(finding('FW-ORDER-DEAD', fwRes, { title: `${dead.length} active rule${dead.length === 1 ? '' : 's'} never run`, detail: `After "${blockAll.name || `Rule #${blockAll.id}`}": ${names}${dead.length > 5 ? '…' : ''}.` }))
+          }
+          const odd = list.map((rule) => ({ rule, conds: oddConditions(rule, domains) })).filter((x) => x.conds.length)
+          for (const { rule, conds } of odd) {
+            const ruleRes = { type: 'firewall_rule', id: `${fwId}/${rule.id}`, name: rule.name || `Rule #${rule.id}` }
+            findings.push(finding('FW-COND', ruleRes, { detail: `Rule "${ruleRes.name}" compares ${conds.map((c) => `${c.variable} ${c.operator} "${c.argument}"`).join(' and ')}. A URI never equals a host name.` }))
+          }
+          if (list.length && !odd.length) findings.push(pass('FW-COND', fwRes))
+          if (blockAll || dead.length) log(`Rule order: "${blockAll.name || blockAll.id}" blocks every request${dead.length ? `, ${dead.length} rules after it never run` : ''}`)
           return list
         })) || []
 
@@ -525,13 +786,26 @@ export function createScanner({ external = true } = {}) {
         for (const inst of instances) {
           const fnId = idOf(inst.function)
           const fnDetail = fnId != null ? await fn(fnId).catch(() => null) : null
-          if (/bot/i.test(`${inst.name || ''} ${fnDetail?.name || ''}`)) botInstances.push(inst)
+          const kind = classifyBotInstance(inst, fnDetail)
+          if (kind.vendor) botInstances.push({ ...inst, kind })
         }
         const running = botInstances.filter((inst) => inst.active !== false && executed.has(String(inst.id)))
         log(`${instances.length} function instances on the firewall · ${botInstances.length} related to Bot Manager · ${running.length} run by an active rule`)
         let botDetail = 'No function instance related to Bot Manager on the firewall.'
         if (botInstances.length && !running.length) botDetail = `Bot Manager instance "${botInstances[0].name}" exists but no active rule runs it.`
         findings.push(check(running.length === 0, 'BOT-NONE', fwRes, { detail: botDetail, passExtra: { detail: `Running instance: ${running[0]?.name}.` } }))
+        if (!running.length) return
+
+        const best = running.find((i) => i.kind.effective === 'mitigate') || running.find((i) => i.kind.vendor === 'azion') || running[0]
+        const instRes = { type: 'function_instance', id: `${fwId}/${best.id}`, name: best.name || `Instance #${best.id}` }
+        for (const inst of running) log(`"${inst.name}": ${inst.kind.vendor === 'radware' ? 'Radware Bot Manager, mode not exposed by the Azion API' : inst.kind.note || 'mode not identified'}`)
+        if (best.kind.vendor === 'azion' && best.kind.effective === 'mitigate') findings.push(pass('BOT-MODE', instRes, { detail: `"${instRes.name}": ${best.kind.note}.` }))
+        else if (best.kind.vendor === 'azion' && best.kind.effective === 'allow') findings.push(finding('BOT-MODE', instRes, { detail: `"${instRes.name}": ${best.kind.note}. Bots are scored and logged, not blocked.` }))
+        else if (best.kind.vendor === 'radware') {
+          findings.push(finding('BOT-MODE', instRes, { status: 'inconclusive', title: 'Radware Bot Manager mode not confirmed', detail: 'The Azion API shows that the rule runs the Radware function, not whether it is in blocking or monitor mode. Confirm blocking in the Radware portal.' }))
+        } else {
+          findings.push(finding('BOT-MODE', instRes, { status: 'inconclusive', title: 'Bot Manager mode not confirmed', detail: `"${instRes.name}": ${best.kind.note || 'the instance args do not show the action'}. Check the JSON Args of the instance.` }))
+        }
       })
     }
 
@@ -588,7 +862,51 @@ export function createScanner({ external = true } = {}) {
       }
     }
 
-    return { findings, summary: summarize(findings), links: { applicationId: appId, firewallId: fwId, domains } }
+    if (domains.length) {
+      await step('Domains: DNS, certificate and headers', async (log) => {
+        log(external ? 'Requesting each domain from Azion and resolving it through dns.google' : 'Requesting each domain from Azion (DNS check off with the external probe)')
+        const result = await siteCheck({ workloadId: workload.id, dns: external })
+        if (result.skipped) log(`${result.skipped} more domains not checked (limit 10 per workload)`)
+        for (const d of result.domains || []) {
+          const res = { type: 'domain', id: d.host, name: d.host }
+          const http = d.http || {}
+          const dns = d.dns
+          log(`${d.host}: ${http.status ? `HTTP ${http.status}` : http.reason || 'no answer'}${dns ? ` · DNS ${dns.state}${dns.target ? ` (${dns.target})` : ''}` : ''}`)
+
+          if (dns) {
+            if (dns.state === 'azion') findings.push(pass('DNS-AZION', res, { detail: `Resolves through ${dns.target}.` }))
+            else if (dns.state === 'other' || dns.state === 'private') findings.push(finding('DNS-AZION', res, { detail: `Resolves to ${dns.target}${dns.state === 'private' ? ', a private address' : ''}, not to Azion.` }))
+            else if (dns.state === 'nx' || dns.state === 'none') findings.push(finding('DNS-AZION', res, { severity: 'low', title: 'Domain does not resolve', detail: 'The domain is on the workload but has no DNS record. Remove it or point it to Azion.' }))
+            else findings.push(finding('DNS-AZION', res, { status: 'inconclusive', title: 'DNS pointing not confirmed', detail: dns.state === 'a' ? `Only A records (${dns.target}). An Azion ANAME or ALIAS also answers this way, so it cannot be confirmed.` : `DNS query failed: ${dns.error || 'no answer'}.` }))
+          }
+
+          if (http.tls) findings.push(finding('TLS-CERT-HOST', res, { detail: `HTTPS request from Azion failed: ${http.reason}.` }))
+          else if (http.status) findings.push(pass('TLS-CERT-HOST', res))
+          else findings.push(finding('TLS-CERT-HOST', res, { status: 'inconclusive', title: 'Domain did not answer', detail: `HTTPS request from Azion: ${http.reason || 'no answer'}. A Firewall rule that drops Azion addresses gives the same result.` }))
+
+          if (http.status >= 200 && http.status < 400) {
+            const g = gradeHeaders(http.headers)
+            const gradeDetail = g.missing.length ? `Grade ${g.grade}. Missing or weak: ${g.missing.join(', ')}.` : 'Grade A.'
+            findings.push(g.grade === 'A' ? pass('HDR-GRADE', res, { detail: gradeDetail }) : finding('HDR-GRADE', res, { severity: g.grade === 'B' ? 'low' : 'medium', title: `Security headers grade ${g.grade}`, detail: gradeDetail }))
+            findings.push(check(g.leaks.length > 0, 'HDR-LEAK', res, { detail: g.leaks.join(' · ') }))
+          } else if (http.status) {
+            findings.push(finding('HDR-GRADE', res, { status: 'inconclusive', title: 'Security headers not graded', detail: `The home page answered HTTP ${http.status}, so the headers may come from an error or block page.` }))
+          }
+        }
+      })
+    }
+
+    if (staticOnly) {
+      for (const f of findings) {
+        if (!STATIC_NOT_APPLICABLE.has(f.id)) continue
+        f.status = 'not_applicable'
+        f.severity = CHECKS[f.id].severity
+        f.title = `${CHECKS[f.id].title} (not applicable to static content)`
+        f.detail = 'Marked as a static-only workload: there is no user input for the WAF, rate limit or Bot Manager to protect. Blocking by network list counts more instead.'
+      }
+    }
+
+    return { findings, summary: summarize(findings), links: { applicationId: appId, firewallId: fwId, domains }, static: staticOnly }
   }
 
   return { scanWorkload }

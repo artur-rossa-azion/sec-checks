@@ -1,6 +1,6 @@
 # Security Checks
 
-Audits the workloads of an Azion account against the hardening checklist for AI-driven automated attacks (`blog-post.md`): Origin Shield, WAF in Blocking, Bot Manager, rate limiting, network lists and TLS. Each condition that fails becomes a risk with a severity and a recommendation.
+Audits the workloads of an Azion account against the hardening checklist for AI-driven automated attacks (`blog-post.md`): Origin Shield, WAF in Blocking, Bot Manager, rate limiting, network lists, firewall rule order, TLS and certificates, security headers and DNS. Each condition that fails becomes a risk with a severity and a recommendation.
 
 The workload list (domains on v3 accounts) loads one page of 25 at a time from the API, with Previous and Next. The search box queries the API (`search`), so it finds workloads on pages not loaded yet. Pick workloads across pages and scan them, or use "Scan all", which fetches the full list only when the scan starts. Results are saved in `localStorage`, scoped to the signed-in account, and every new scan is compared with the previous one, so the UI and the PDF report show what was resolved, what is new and how the score evolved.
 
@@ -27,6 +27,7 @@ scripts/
 src/functions/
   main.js                        routes
   probe.js                       origin reachability probe
+  site-check.js                  DNS, certificate and security headers of the workload domains
   switch-account.js              switch account through the Console session
   community-auth.js              kit session handler, never edit
 ```
@@ -51,12 +52,37 @@ src/functions/
 | `WAF-EXC-COUNT` | medium at 10, high at 25 | Active WAF exceptions | WAF exceptions |
 | `WAF-EXC-BROAD` | high | Exception for every rule (`rule_id` 0) or every path without conditions | WAF exceptions |
 | `WAF-SENS` | medium | Threat family at `lowest` sensitivity | WAF thresholds |
-| `BOT-NONE` | high | No active firewall rule runs a function instance whose name contains `bot` | firewall functions |
+| `FW-ORDER-ALL` | critical | An active Deny, Drop or custom response rule matches every request (no criteria, or only every path) | firewall rules |
+| `FW-ORDER-DEAD` | high | Active rules after that rule, which never run | firewall rules |
+| `FW-COND` | medium | A condition compares the URI or query with a host name, so it is never true | firewall rules |
+| `WAF-OFF` | high | A rule that applies a WAF is inactive | firewall rules |
+| `BOT-NONE` | high | No active firewall rule runs a Bot Manager function instance (by name, Azion Bot Manager args `action` and `threshold`, or Radware/ShieldSquare) | firewall functions |
+| `BOT-MODE` | high | The Bot Manager instance only observes: `action` is `allow` or missing, or `redirect`/`custom_html` lacks its parameter. Inconclusive without a threshold, or for Radware, whose mode the API does not expose | function instance args and function default args |
 | `TLS-MIN` | medium | Workload minimum TLS below 1.2 | v4 workload |
 | `TLS-REDIRECT` | medium | HTTP ports open without a `redirect_http_to_https` rule | workload, application rules |
+| `TLS-CERT-EXP` | high when expired or 15 days or less, medium up to 30, low up to 60 | Certificate attached to the workload close to expiry. Automatic renewal (managed or Let's Encrypt) lowers 30 days or less to low and passes 31 to 60. Pending issuance is medium | workload, v4 certificate |
+| `TLS-CERT-HOST` | high | The domain presents a certificate that does not cover it, has expired or has an incomplete chain | site check |
+| `HDR-GRADE` | low for grade B, medium for C and D | Security headers of the home page, graded A to D by how many of six are missing or weak: HSTS with `max-age`, CSP without `unsafe-inline`, `unsafe-eval` or a bare `*`, X-Frame-Options or `frame-ancestors`, `nosniff`, Referrer-Policy, Permissions-Policy. Graded only on 2xx or 3xx answers | site check |
+| `HDR-LEAK` | low | `X-Powered-By`, or a `Server` header with a version (Azion's own Server header is ignored) | site check |
+| `DNS-AZION` | high, low when the name does not resolve | The domain resolves to another destination or a private address instead of Azion. Only A records is inconclusive, because an Edge DNS ANAME answers the same way | site check, dns.google |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
 
-Score: severity-weighted share of evaluated checks that passed (critical 25, high 10, medium 5, low 2). Inconclusive checks are left out.
+Score: severity-weighted share of evaluated checks that passed (critical 25, high 10, medium 5, low 2). Inconclusive and not applicable checks are left out.
+
+## Static content
+
+A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect. When a workload is marked as static content only, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable and `FW-NETLIST` rises to medium, since blocking at the edge by network list is the control that matters there. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+
+## Site check
+
+For each workload domain (up to 10, wildcards skipped), `POST /api/site-check` runs two tests from the Function:
+
+| Test | How | Feeds |
+|---|---|---|
+| HTTPS request | `GET https://<domain>/`, no redirects followed, 8 s timeout | `TLS-CERT-HOST`, `HDR-GRADE`, `HDR-LEAK` |
+| DNS | `dns.google` DNS-over-HTTPS, type A with the CNAME chain | `DNS-AZION` |
+
+The Function receives only a workload id, reads the workload with the caller's credentials and checks only its domains. Only the graded headers and `Server` and `X-Powered-By` reach the browser, never cookies or the body. The DNS test follows the "External checks" checkbox, which also controls check-host.net. The HTTPS request leaves from Azion infrastructure, so a Firewall rule that drops Azion addresses makes it inconclusive, not a risk.
 
 ## Origin probe
 
@@ -76,7 +102,7 @@ For each address and scheme allowed by the transport policy, `POST /api/probe` r
 | unreachable | closed | inconclusive, origin may be down |
 | any | error or unfinished | inconclusive |
 
-The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external test sends origin hosts and ports to check-host.net. Users turn it off with the "External origin probe" checkbox.
+The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external test sends origin hosts and ports to check-host.net. Users turn it off with the "External checks" checkbox.
 
 ## API
 
@@ -90,6 +116,7 @@ The Function never probes a URL sent by the browser: it receives a connector id 
 | `GET /api/switch-account/accounts?type=&q=&page=` | Accounts the user can enter. `type` is `clients`, `groups`, `resellers` or `brands`. Returns `{ results: [{ id, name, clientId, type, parentId }], count, page, pageSize }` |
 | `GET /api/switch-account/nested?page=` | Accounts nested under the current account, same shape |
 | `POST /api/switch-account/switch` | Body `{ id }`. Same-origin JSON only. Switches the Console session and keeps the last `azsid` Console sets. Returns `{ switched, id }` |
+| `POST /api/site-check` | Body `{ workloadId, dns }`. `dns: false` skips dns.google. Returns `{ domains: [{ host, dns: { state, target } \| null, http: { status, headers } \| { status: 0, tls, reason } }], skipped }` |
 | `GET /api/probe/external?id=` | Polls a check-host.net request. Returns `{ done, nodes: [{ node, state: open\|closed\|pending, detail }] }` |
 
 ## Switch account
@@ -111,14 +138,14 @@ Security: the Function never forwards a path or parameter name from the browser.
 
 | Key | Content |
 |---|---|
-| `sec-checks.v1.account.<accountId>` | `{ targets: { [workloadId]: { name, domains, scans: [{ at, summary, findings, links, external }] } } }`, last 30 scans per workload |
+| `sec-checks.v1.account.<accountId>` | `{ targets: { [workloadId]: { name, domains, scans: [{ at, summary, findings, links, external, static }] } }, static: { [workloadId]: boolean } }`, last 30 scans per workload. `static` holds only the user's overrides of the name guess |
 | `sec-checks.v1.settings` | `{ external }` |
 
 The diff between two scans compares open risks by `key` (`<check id>\|<resource type>:<resource id>`).
 
 ## Scan progress
 
-While a scan runs, a progress panel above the table lists each workload (queued, running, done or failed) with a progress bar. Each workload expands into its steps: workload settings, deployment, firewall modules, firewall rules, each WAF, Bot Manager, application rules, each connector, each origin probe and the v3 origins. A step shows what it read (log lines) and the result of every check it ran, as soon as it finishes. Origin probes log the Azion-side result and the check-host.net nodes as they answer. A step that fails records an inconclusive `SCAN-ERROR` and the scan continues. A `401` stops the run.
+While a scan runs, a progress panel above the table lists each workload (queued, running, done or failed) with a progress bar. Each workload expands into its steps: workload settings, certificate, deployment, firewall modules, firewall rules, each WAF, Bot Manager, application rules, each connector, each origin probe, the v3 origins and the domains. A step shows what it read (log lines) and the result of every check it ran, as soon as it finishes. Origin probes log the Azion-side result and the check-host.net nodes as they answer. A step that fails records an inconclusive `SCAN-ERROR` and the scan continues. A `401` stops the run.
 
 ## Report
 

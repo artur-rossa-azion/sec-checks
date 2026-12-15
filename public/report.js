@@ -54,11 +54,12 @@ function targetSection(entry) {
   const open = scan.findings.filter((f) => f.status === 'fail').sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity))
   const inconclusive = scan.findings.filter((f) => f.status === 'inconclusive')
   const passed = scan.findings.filter((f) => f.status === 'pass')
+  const notApplicable = scan.findings.filter((f) => f.status === 'not_applicable')
   const c = scan.summary.counts
 
   return el('section', { class: 'azc-card report-target' }, [
     el('h2', { text: entry.name }),
-    el('p', { class: 'azc-meta', text: `Workload #${entry.id}${entry.domains?.length ? ` · ${entry.domains.join(', ')}` : ''}` }),
+    el('p', { class: 'azc-meta', text: `Workload #${entry.id}${entry.domains?.length ? ` · ${entry.domains.join(', ')}` : ''}${scan.static ? ' · static content only' : ''}` }),
     el('p', {}, [
       'Score ',
       scoreTag(scan.summary.score),
@@ -91,6 +92,8 @@ function targetSection(entry) {
     inconclusive.length ? el('div', {}, inconclusive.map(findingBlock)) : null,
     el('h3', { text: `Controls passed (${passed.length})` }),
     table(['Control', 'Check', 'Resource'], passed.map((f) => [f.control, f.title, f.resource.name])),
+    notApplicable.length ? el('h3', { text: `Not applicable to static content (${notApplicable.length})` }) : null,
+    notApplicable.length ? table(['Control', 'Check', 'Resource'], notApplicable.map((f) => [f.control, f.title.replace(/ \(not applicable to static content\)$/, ''), f.resource.name])) : null,
   ])
 }
 
@@ -152,9 +155,9 @@ export function buildReport({ entries }) {
     ),
     el('h3', { text: 'Method' }),
     el('p', {
-      text: 'Configuration checks read the account through the Azion API. The origin test opens a connection to every HTTP origin twice: from Azion infrastructure, which must succeed, and from public check-host.net nodes outside Azion, which must be refused. Enabling the Origin Shield module alone does not pass this test. The origin firewall must deny every source outside the Azion Origin Shield prefixes.',
+      text: 'Configuration checks read the account through the Azion API. The origin test opens a connection to every HTTP origin twice: from Azion infrastructure, which must succeed, and from public check-host.net nodes outside Azion, which must be refused. Enabling the Origin Shield module alone does not pass this test. The origin firewall must deny every source outside the Azion Origin Shield prefixes. Each workload domain is requested from Azion infrastructure to check the certificate it presents and grade six security headers (A to D), and resolved through dns.google to check that it points to Azion.',
     }),
-    el('p', { text: 'Score: share of evaluated checks that passed, weighted 25 for critical, 10 for high, 5 for medium and 2 for low. Inconclusive checks are left out.' }),
+    el('p', { text: 'Score: share of evaluated checks that passed, weighted 25 for critical, 10 for high, 5 for medium and 2 for low. Inconclusive checks, and the WAF, rate limit and Bot Manager checks of workloads marked as static content only, are left out.' }),
     el('h3', { text: 'Not verified automatically' }),
     table(['Control', 'Review'], NOT_AUTOMATED),
     ]),
