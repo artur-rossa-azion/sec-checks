@@ -1,7 +1,7 @@
 import { SEVERITIES, contractNotice } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, scoreTag, formatDate, contractNote } from './ui.js'
-import { scoreGauge, severityBar, stackedRows, trendChart } from './charts.js'
+import { scoreGauge, severityBar, stackedRows, trendChart, SCORE_NOTE } from './charts.js'
 import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable } from './views.js'
 
 const NOT_AUTOMATED = [
@@ -115,10 +115,11 @@ export function buildReport({ entries }) {
     el('section', { class: 'azc-card' }, [
     el('h2', { text: 'Executive summary' }),
     el('div', { class: 'report-hero' }, [
-      scoreGauge(avg, { size: 200, caption: 'Average score' }),
+      scoreGauge(avg, { size: 200, caption: 'Average hardening score' }),
       el('div', { class: 'hero__body' }, [
         el('p', { class: 'hero__headline' }, [el('strong', { text: `${totalOpen} open risk${totalOpen === 1 ? '' : 's'}` }), ` across ${scanned.length} workload${scanned.length === 1 ? '' : 's'}`, totals.critical ? el('span', { class: 'hero__alert', text: ` · ${totals.critical} critical` }) : null]),
         severityBar(totals, { height: 14 }),
+        el('p', { class: 'score-note', text: SCORE_NOTE }),
         el('p', { class: 'azc-meta', text: `Since the previous scan of each workload: ${resolved} resolved, ${added} new. Checks: Origin Shield, Firewall rules and order, WAF in Blocking, Bot Manager mode, rate limiting, network lists, TLS and certificates, security headers and DNS.` }),
       ]),
     ]),
@@ -126,7 +127,7 @@ export function buildReport({ entries }) {
       el('div', {}, [el('h3', { text: 'Fix first' }), groups.length ? fixFirstList(groups) : el('p', { text: 'No open risks.' })]),
       el('div', {}, [el('h3', { text: 'Risks by control' }), groups.length ? stackedRows(controlRows(view.open)) : el('p', { text: 'Nothing open.' })]),
     ]),
-    trend.length > 1 ? el('h3', { text: 'Average score over time' }) : null,
+    trend.length > 1 ? el('h3', { text: 'Average hardening score over time' }) : null,
     trend.length > 1 ? trendChart(trend) : null,
     domains.length ? el('h3', { text: `Domains (${domains.length})` }) : null,
     domains.length ? domainTable(domains) : null,
@@ -144,7 +145,7 @@ export function buildReport({ entries }) {
     el('p', {
       text: 'Configuration checks read the account through the Azion API. The origin test opens a connection to every HTTP origin twice: from Azion infrastructure, which must succeed, and from public check-host.net nodes outside Azion, which must be refused. Enabling the Origin Shield module alone does not pass this test. The origin firewall must deny every source outside the Azion Origin Shield prefixes. Each workload domain is requested from Azion infrastructure to check the certificate it presents and grade six security headers (A to D), and resolved through dns.google to check that it points to Azion.',
     }),
-    el('p', { text: 'Score: share of evaluated checks that passed, weighted 25 for critical, 10 for high, 5 for medium and 2 for low. Inconclusive checks, and the WAF, rate limit and Bot Manager checks of workloads marked as static content only, are left out.' }),
+    el('p', { text: 'Hardening score: it measures which protections are applied and how they are configured, not how effectively they block attacks. It is the share of evaluated checks that passed, weighted 25 for critical, 10 for high, 5 for medium and 2 for low. Inconclusive checks, and the WAF, rate limit and Bot Manager checks of workloads marked as static content only, are left out.' }),
     el('h3', { text: 'Not verified automatically' }),
     table(['Control', 'Review'], NOT_AUTOMATED),
     ]),

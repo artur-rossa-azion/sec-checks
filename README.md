@@ -40,7 +40,7 @@ Tabs live in the URL hash, so back, forward and shared links keep the view.
 
 | Tab | Hash | Shows |
 |---|---|---|
-| Overview | `#overview` | Account score gauge, open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, average score over time with good and at-risk bands, workloads with the lowest score |
+| Overview | `#overview` | Hardening score gauge (controls applied, not effectiveness), open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, average score over time with good and at-risk bands, workloads with the lowest score |
 | Workloads | `#workloads` | The workload list with score, trend and an open-risk bar per row, selection and scans. The drawer shows control tiles (worst finding per control), the workload domains and every finding |
 | Risks | `#risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
 | Domains | `#domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
@@ -83,7 +83,7 @@ Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `-
 | `DNS-AZION` | high, low when the name does not resolve | The domain resolves to another destination or a private address instead of Azion. Only A records is inconclusive, because an Edge DNS ANAME answers the same way | site check, dns.google |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
 
-Score: severity-weighted share of evaluated checks that passed (critical 25, high 10, medium 5, low 2). Inconclusive and not applicable checks are left out.
+Hardening score: it measures which protections are applied and how they are configured, not how effectively they block attacks (that needs traffic and security event analysis). The app says so next to every score. It is the severity-weighted share of evaluated checks that passed (critical 25, high 10, medium 5, low 2). Inconclusive and not applicable checks are left out.
 
 ## Static content
 

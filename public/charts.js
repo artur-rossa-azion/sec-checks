@@ -2,6 +2,10 @@ import { el } from './ui.js'
 
 const SVG = 'http://www.w3.org/2000/svg'
 export const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low']
+
+/** What the score is and is not, shown wherever the score is. */
+export const SCORE_NOTE =
+  'The hardening score measures which protections are applied and how they are configured. It does not measure how effectively they block attacks, which needs traffic and security event analysis.'
 const LABEL = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low' }
 
 function svg(tag, attrs = {}, text) {
@@ -20,7 +24,7 @@ export function scoreBand(score) {
 }
 
 /** Half-circle gauge for a 0 to 100 score, with the band label under the number. */
-export function scoreGauge(score, { size = 200, caption = 'Account score' } = {}) {
+export function scoreGauge(score, { size = 200, caption = 'Hardening score' } = {}) {
   const band = scoreBand(score)
   const r = size / 2 - 14
   const cx = size / 2
@@ -33,7 +37,7 @@ export function scoreGauge(score, { size = 200, caption = 'Account score' } = {}
   root.append(svg('path', { d: arc, class: 'gauge__value', 'stroke-dasharray': `${(value / 100) * length} ${length}` }))
   root.append(svg('text', { x: cx, y: cy - 8, class: 'gauge__number', 'text-anchor': 'middle' }, score == null ? '—' : String(score)))
   root.append(svg('text', { x: cx, y: cy + 22, class: 'gauge__label', 'text-anchor': 'middle' }, band.label))
-  return root
+  return el('figure', { class: 'gauge-wrap' }, [root, el('figcaption', { class: 'gauge__caption', text: caption, title: SCORE_NOTE })])
 }
 
 /**

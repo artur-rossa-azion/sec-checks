@@ -1,7 +1,7 @@
 import { CHECKS, ACTIONS, WEIGHTS, SEVERITIES, contractNotice } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, formatDate, contractNote } from './ui.js'
-import { scoreGauge, scoreBand, severityBar, stackedRows, trendChart, badge, SEVERITY_ORDER } from './charts.js'
+import { scoreGauge, scoreBand, severityBar, stackedRows, trendChart, badge, SEVERITY_ORDER, SCORE_NOTE } from './charts.js'
 
 const latest = (entry) => entry?.scans?.[entry.scans.length - 1] ?? null
 const previous = (entry) => entry?.scans?.[entry.scans.length - 2] ?? null
@@ -100,6 +100,7 @@ export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisk
         view.counts.critical ? el('span', { class: 'hero__alert', text: ` · ${view.counts.critical} critical to fix now` }) : null,
       ]),
       severityBar(view.counts, { height: 14, onSelect: (sev) => onRisks({ severity: sev }) }),
+      el('p', { class: 'score-note', text: SCORE_NOTE }),
       el('div', { class: 'kpis' }, [
         kpi('Workloads scanned', `${view.entries.length}${total != null ? ` / ${total}` : ''}`),
         kpi('Resolved since previous scan', String(view.resolved), view.resolved ? 'good' : null),
@@ -129,7 +130,7 @@ export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisk
 
   const trend = scoreTrend(view.entries)
   const evolution = card(
-    'Score over time',
+    'Hardening score over time',
     trend.length > 1
       ? trendChart(trend)
       : el('div', { class: 'trend-empty' }, [
@@ -140,7 +141,7 @@ export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisk
 
   const worst = [...view.entries].sort((a, b) => latest(a).summary.score - latest(b).summary.score).slice(0, 6)
   const atRisk = card(
-    'Workloads with the lowest score',
+    'Workloads with the lowest hardening score',
     el(
       'ul',
       { class: 'worst' },

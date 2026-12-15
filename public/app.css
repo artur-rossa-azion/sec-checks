@@ -747,3 +747,7 @@
 .dcard__badges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
 .dcard__item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .dcard__label { font-size: 12px; color: var(--text-secondary); }
+
+.gauge-wrap { margin: 0; display: flex; flex-direction: column; align-items: center; gap: var(--space-1); }
+.gauge__caption { font-size: 12px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; cursor: help; }
+.score-note { margin: 0; font-size: 12px; color: var(--text-secondary); max-width: 80ch; }

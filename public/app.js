@@ -529,7 +529,7 @@ function renderDrawer() {
   drawerBody.replaceChildren(
     staticToggle(w),
     el('div', { class: 'score-row' }, [
-      el('span', { class: 'azc-metric', text: String(last.summary.score) }),
+      el('span', { class: 'azc-metric', text: String(last.summary.score), title: 'Hardening score: protections applied and configured, not how effectively they block attacks.' }),
       el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
         el('div', { class: 'azc-row' }, [scoreTag(last.summary.score), delta(last.summary.score, prev?.summary.score)]),
         el('span', { class: 'azc-meta', text: `Scanned ${formatDate(last.at)}${last.external ? '' : ' · external probe off'}` }),
