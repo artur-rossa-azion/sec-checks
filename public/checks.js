@@ -11,6 +11,67 @@ const CERT_WARN_DAYS = 30
 const CERT_HIGH_DAYS = 15
 const CERT_PLAN_DAYS = 60
 
+/**
+ * Checks whose fix enables or widens a contracted product, so it adds consumption. The product name goes into the
+ * contract notice shown next to the recommendation.
+ */
+export const BILLABLE = {
+  'WAF-MODULE': 'WAF',
+  'WAF-NONE': 'WAF',
+  'WAF-MODE': 'WAF',
+  'WAF-SCOPE': 'WAF',
+  'WAF-OFF': 'WAF',
+  'BOT-NONE': 'Bot Manager',
+  'BOT-MODE': 'Bot Manager',
+  'FW-MISSING': 'Firewall',
+  'FW-INACTIVE': 'Firewall',
+  'ORG-SHIELD': 'Origin Shield',
+  'ORG-ACL': 'Origin Shield',
+}
+
+/** Contract notice for a check that adds consumption, or null. Bot Manager also runs as a Function. */
+export function contractNotice(id) {
+  const product = BILLABLE[id]
+  if (!product) return null
+  const products = product === 'Bot Manager' ? 'Bot Manager and Functions' : product
+  return `Uses a contracted product (${products}). Check your contract to confirm it includes ${products}, and the contracted reservation if there is one, before enabling it: this increases consumption.`
+}
+
+/** Imperative one-liners for the "what to fix first" list, keyed by check id. */
+export const ACTIONS = {
+  'ORG-REACH': 'Close the origin to everything but Azion',
+  'ORG-SHIELD': 'Enable Origin Shield on the connector',
+  'ORG-ACL': 'Enable the Origin IP ACL',
+  'ORG-HTTP': 'Use HTTPS only to the origin',
+  'FW-MISSING': 'Attach a Firewall to the workload',
+  'FW-INACTIVE': 'Activate the Firewall',
+  'FW-RATE': 'Add rate limiting to sensitive endpoints',
+  'FW-NETPROT': 'Enable Network Protection',
+  'FW-NETLIST': 'Block known bad sources with Network Lists',
+  'FW-ORDER-ALL': 'Fix the rule that blocks every request',
+  'FW-ORDER-DEAD': 'Reorder the rules that never run',
+  'FW-COND': 'Fix rule conditions that are never true',
+  'WAF-MODULE': 'Enable the WAF module',
+  'WAF-NONE': 'Apply a WAF',
+  'WAF-MODE': 'Switch the WAF to Blocking',
+  'WAF-SCOPE': 'Extend the WAF to every path',
+  'WAF-OFF': 'Activate the inactive WAF rules',
+  'WAF-EXC-COUNT': 'Review the WAF exceptions',
+  'WAF-EXC-BROAD': 'Narrow the broad WAF exceptions',
+  'WAF-SENS': 'Raise the lowest WAF sensitivities',
+  'BOT-NONE': 'Run Bot Manager on critical endpoints',
+  'BOT-MODE': 'Make Bot Manager block bad bots',
+  'TLS-MIN': 'Require TLS 1.2 or higher',
+  'TLS-REDIRECT': 'Redirect HTTP to HTTPS',
+  'TLS-CERT-EXP': 'Renew certificates close to expiry',
+  'TLS-CERT-HOST': 'Fix the certificate presented on the domain',
+  'HDR-GRADE': 'Add the missing security headers',
+  'HDR-LEAK': 'Hide technology versions in headers',
+  'DNS-AZION': 'Point every domain to Azion',
+  'WL-DOMAIN': 'Disable the default workload domain',
+  'SCAN-ERROR': 'Scan again',
+}
+
 /** Every risk the scanner reports, keyed by check id. Severity may be overridden per finding. */
 export const CHECKS = {
   'ORG-REACH': {
@@ -335,7 +396,11 @@ function isBroadException(e) {
 // Name or domain label that marks a workload serving only static content (assets, images, fonts, files).
 const STATIC_NAME = /(^|[.\-_\s])(statics?|estaticos?|assets?|cdn|imgs?|images?|imagens?|media|midia|files?|arquivos|fonts?|downloads?)\d*([.\-_\s]|$)/i
 // Checks that do not apply to a static-only workload: there is no user input to inspect or abuse.
-const STATIC_NOT_APPLICABLE = new Set(['WAF-NONE', 'WAF-MODE', 'WAF-SCOPE', 'FW-RATE', 'BOT-NONE', 'BOT-MODE'])
+const STATIC_NOT_APPLICABLE = new Set(['WAF-MODULE', 'WAF-NONE', 'WAF-MODE', 'WAF-SCOPE', 'WAF-OFF', 'WAF-SENS', 'WAF-EXC-COUNT', 'WAF-EXC-BROAD', 'FW-RATE', 'BOT-NONE', 'BOT-MODE'])
+// A static-only workload still needs a Firewall, but only to block at the edge: never WAF, rate limit or Bot Manager.
+const STATIC_RECOMMENDATION = {
+  'FW-MISSING': 'Attach a Firewall to the workload deployment with Deny or Drop rules that match Network Lists of known bad sources. A static-only workload does not need WAF, rate limiting or Bot Manager.',
+}
 
 /** Guess, from the workload name and its domains, whether it serves only static content. Users can override it. */
 export function looksStatic(name, domains = []) {
@@ -447,12 +512,14 @@ export function certificateRisk(cert, now = Date.now()) {
 /**
  * Grades the security headers of one response, A to D, by how many of the six graded headers are missing or weak.
  * A JSON answer is an API: browsers do not render it, so only HSTS and nosniff are graded (A, B or C).
+ * A redirect has no content to render either, so only HSTS is graded (A or B).
  */
-export function gradeHeaders(headers = {}) {
+export function gradeHeaders(headers = {}, status = 200) {
   const h = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v ?? '')]))
   const csp = h['content-security-policy'] || ''
   const frameAncestors = /frame-ancestors/i.test(csp)
-  const api = /json/i.test(h['content-type'] || '')
+  const redirect = status >= 300 && status < 400
+  const api = !redirect && /json/i.test(h['content-type'] || '')
   const all = [
     { header: 'Strict-Transport-Security', ok: /max-age=\d+/i.test(h['strict-transport-security'] || '') },
     { header: 'Content-Security-Policy', ok: !!csp && !/'unsafe-inline'|'unsafe-eval'|(^|[\s;])\*([\s;]|$)/i.test(csp) },
@@ -461,11 +528,12 @@ export function gradeHeaders(headers = {}) {
     { header: 'Referrer-Policy', ok: !!h['referrer-policy'] },
     { header: 'Permissions-Policy', ok: !!h['permissions-policy'] },
   ]
-  const checks = api ? all.filter((c) => ['Strict-Transport-Security', 'X-Content-Type-Options'].includes(c.header)) : all
+  const scope = redirect ? ['Strict-Transport-Security'] : api ? ['Strict-Transport-Security', 'X-Content-Type-Options'] : null
+  const checks = scope ? all.filter((c) => scope.includes(c.header)) : all
   const missing = checks.filter((c) => !c.ok).map((c) => c.header)
-  const grade = api ? ['A', 'B', 'C'][missing.length] : missing.length === 0 ? 'A' : missing.length <= 2 ? 'B' : missing.length <= 4 ? 'C' : 'D'
+  const grade = scope ? ['A', 'B', 'C'][missing.length] : missing.length === 0 ? 'A' : missing.length <= 2 ? 'B' : missing.length <= 4 ? 'C' : 'D'
   const leaks = [h['x-powered-by'] && `X-Powered-By: ${h['x-powered-by']}`, h.server && /\d/.test(h.server) && !/^azion/i.test(h.server) && `Server: ${h.server}`].filter(Boolean)
-  return { grade, missing, leaks, api }
+  return { grade, missing, leaks, api, redirect }
 }
 
 function finding(id, resource, extra = {}) {
@@ -480,8 +548,9 @@ function finding(id, resource, extra = {}) {
     title: extra.title || (status === 'pass' ? check.pass : check.title),
     detail: extra.detail || '',
     evidence: extra.evidence || [],
-    recommendation: check.recommendation,
+    recommendation: extra.recommendation || check.recommendation,
     resource,
+    ...(extra.data ? { data: extra.data } : {}),
   }
 }
 
@@ -666,7 +735,8 @@ export function createScanner({ external = true, isStatic = null } = {}) {
         return findings.push(finding('TLS-CERT-EXP', certRes, { status: 'inconclusive', title: 'Certificate validity not reported', detail: 'The API did not return the expiry date.' }))
       }
       const detailText = `Valid until ${String(validity || '-').slice(0, 10)}${risk.days !== null ? ` (${risk.days} days)` : ''}. Used by this workload${domains.length ? ` (${domains.slice(0, 3).join(', ')}${domains.length > 3 ? '…' : ''})` : ''}.`
-      findings.push(risk.severity ? finding('TLS-CERT-EXP', certRes, { severity: risk.severity, title: risk.title, detail: detailText }) : pass('TLS-CERT-EXP', certRes, { detail: detailText }))
+      const data = { days: risk.days, managed: risk.managed, validity: validity || null, domains }
+      findings.push(risk.severity ? finding('TLS-CERT-EXP', certRes, { severity: risk.severity, title: risk.title, detail: detailText, data }) : pass('TLS-CERT-EXP', certRes, { detail: detailText, data }))
     })
 
     const { appId = null, fwId = null } =
@@ -881,10 +951,10 @@ export function createScanner({ external = true, isStatic = null } = {}) {
           log(`${d.host}: ${http.status ? `HTTP ${http.status}` : http.reason || 'no answer'}${dns ? ` · DNS ${dns.state}${dns.target ? ` (${dns.target})` : ''}` : ''}`)
 
           if (dns) {
-            if (dns.state === 'azion') findings.push(pass('DNS-AZION', res, { detail: `Resolves through ${dns.target}.` }))
-            else if (dns.state === 'other' || dns.state === 'private') findings.push(finding('DNS-AZION', res, { detail: `Resolves to ${dns.target}${dns.state === 'private' ? ', a private address' : ''}, not to Azion.` }))
-            else if (dns.state === 'nx' || dns.state === 'none') findings.push(finding('DNS-AZION', res, { severity: 'low', title: 'Domain does not resolve', detail: 'The domain is on the workload but has no DNS record. Remove it or point it to Azion.' }))
-            else findings.push(finding('DNS-AZION', res, { status: 'inconclusive', title: 'DNS pointing not confirmed', detail: dns.state === 'a' ? `Only A records (${dns.target}). An Azion ANAME or ALIAS also answers this way, so it cannot be confirmed.` : `DNS query failed: ${dns.error || 'no answer'}.` }))
+            if (dns.state === 'azion') findings.push(pass('DNS-AZION', res, { detail: `Resolves through ${dns.target}.`, data: dns }))
+            else if (dns.state === 'other' || dns.state === 'private') findings.push(finding('DNS-AZION', res, { detail: `Resolves to ${dns.target}${dns.state === 'private' ? ', a private address' : ''}, not to Azion.`, data: dns }))
+            else if (dns.state === 'nx' || dns.state === 'none') findings.push(finding('DNS-AZION', res, { severity: 'low', title: 'Domain does not resolve', detail: 'The domain is on the workload but has no DNS record. Remove it or point it to Azion.', data: dns }))
+            else findings.push(finding('DNS-AZION', res, { status: 'inconclusive', title: 'DNS pointing not confirmed', detail: dns.state === 'a' ? `Only A records (${dns.target}). An Azion ANAME or ALIAS also answers this way, so it cannot be confirmed.` : `DNS query failed: ${dns.error || 'no answer'}.`, data: dns }))
           }
 
           if (http.tls) findings.push(finding('TLS-CERT-HOST', res, { detail: `HTTPS request from Azion failed: ${http.reason}.` }))
@@ -896,10 +966,12 @@ export function createScanner({ external = true, isStatic = null } = {}) {
           }
 
           if (http.status >= 200 && http.status < 400) {
-            const g = gradeHeaders(http.headers)
-            const scale = g.api ? ' (JSON API: only HSTS and nosniff graded)' : ''
+            const g = gradeHeaders(http.headers, http.status)
+            const to = http.headers?.location ? ` to ${http.headers.location}` : ''
+            const scale = g.redirect ? ` (redirect${to}: only HSTS graded)` : g.api ? ' (JSON API: only HSTS and nosniff graded)' : ''
             const gradeDetail = g.missing.length ? `Grade ${g.grade}${scale}. Missing or weak: ${g.missing.join(', ')}.` : `Grade A${scale}.`
-            findings.push(g.grade === 'A' ? pass('HDR-GRADE', res, { detail: gradeDetail }) : finding('HDR-GRADE', res, { severity: g.grade === 'B' ? 'low' : 'medium', title: `Security headers grade ${g.grade}`, detail: gradeDetail }))
+            const data = { grade: g.grade, missing: g.missing, scope: g.redirect ? 'redirect' : g.api ? 'api' : 'page' }
+            findings.push(g.grade === 'A' ? pass('HDR-GRADE', res, { detail: gradeDetail, data }) : finding('HDR-GRADE', res, { severity: g.grade === 'B' ? 'low' : 'medium', title: `Security headers grade ${g.grade}`, detail: gradeDetail, data }))
             findings.push(check(g.leaks.length > 0, 'HDR-LEAK', res, { detail: g.leaks.join(' · ') }))
           } else if (http.status) {
             findings.push(finding('HDR-GRADE', res, { status: 'inconclusive', title: 'Security headers not graded', detail: `The home page answered HTTP ${http.status}, so the headers may come from an error or block page.` }))
@@ -910,11 +982,12 @@ export function createScanner({ external = true, isStatic = null } = {}) {
 
     if (staticOnly) {
       for (const f of findings) {
+        if (STATIC_RECOMMENDATION[f.id]) f.recommendation = STATIC_RECOMMENDATION[f.id]
         if (!STATIC_NOT_APPLICABLE.has(f.id)) continue
         f.status = 'not_applicable'
         f.severity = CHECKS[f.id].severity
         f.title = `${CHECKS[f.id].title} (not applicable to static content)`
-        f.detail = 'Marked as a static-only workload: there is no user input for the WAF, rate limit or Bot Manager to protect. Blocking by network list counts more instead.'
+        f.detail = 'Marked as a static-only workload: there is no user input for a WAF, rate limit or Bot Manager to protect, so they are not recommended. Blocking by network list counts more instead.'
       }
     }
 

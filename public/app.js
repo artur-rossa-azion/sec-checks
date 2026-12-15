@@ -1,9 +1,11 @@
 import { getAll, getOptional, getPage } from './api.js'
-import { createScanner, SEVERITIES, workloadDomains, looksStatic } from './checks.js'
+import { createScanner, SEVERITIES, workloadDomains, looksStatic, contractNotice } from './checks.js'
 import * as store from './store.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
-import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon } from './ui.js'
+import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
+import { renderOverview, renderRisks, renderDomains, accountView, domainRows, controlTiles, domainCards } from './views.js'
+import { severityBar } from './charts.js'
 
 const SCAN_CONCURRENCY = 2
 
@@ -20,6 +22,24 @@ const MAX_LOG_LINES = 40
 const PAGE_SIZE = 25
 const SEARCH_DEBOUNCE_MS = 300
 const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '' }
+const TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'workloads', label: 'Workloads' },
+  { id: 'risks', label: 'Risks' },
+  { id: 'domains', label: 'Domains' },
+  { id: 'report', label: 'Report' },
+]
+
+/** The tab in the URL hash, so back, forward and shared links keep the view. */
+function currentTab() {
+  const id = location.hash.replace(/^#/, '')
+  return TABS.some((t) => t.id === id) ? id : 'overview'
+}
+
+function go(tab) {
+  if (currentTab() === tab && location.hash) render()
+  else location.hash = tab
+}
 
 const state = {
   user: null,
@@ -37,6 +57,7 @@ const state = {
   switchReason: null,
   switchStatus: null,
   account: null,
+  riskFilter: {},
 }
 
 const toast = (message, severity = 'info') => AzionCommunity.toast(message, { severity })
@@ -68,32 +89,18 @@ function renderActions() {
   const busy = state.running || state.listing
   actions.replaceChildren(
     state.canSwitch ? button('Switch account', switchAccount, 'outlined', { disabled: busy }) : '',
-    button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }),
-    button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size }),
+    currentTab() === 'workloads' || state.selected.size
+      ? button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size })
+      : '',
     button(state.listing ? 'Listing workloads…' : busy ? 'Scanning…' : 'Scan all', scanAll, 'primary', { disabled: busy || state.listing || state.total === 0 }),
   )
 }
 
-function metricCard(label, value, extra) {
-  return el('div', { class: 'azc-card azc-card--compact' }, [el('div', { class: 'metric-label', text: label }), el('div', { class: 'azc-row' }, [el('span', { class: 'azc-metric', text: value }), extra])])
-}
-
-function renderMetrics(saved) {
-  const entries = Object.values(saved.targets).filter((e) => latest(e))
-  const scores = entries.map((e) => latest(e).summary.score)
-  const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
-  const prevScores = entries.map((e) => (previous(e) || latest(e)).summary.score)
-  const prevAvg = prevScores.length ? Math.round(prevScores.reduce((a, b) => a + b, 0) / prevScores.length) : null
-  const sum = (k) => entries.reduce((n, e) => n + latest(e).summary.counts[k], 0)
-  let resolved = 0
-  for (const e of entries) if (previous(e)) resolved += store.diffScans(previous(e), latest(e)).resolved.length
-  return el('div', { class: 'azc-grid metrics' }, [
-    metricCard('Workloads scanned', `${entries.length}/${state.total ?? '—'}`),
-    metricCard('Average score', avg == null ? '—' : String(avg), avg == null ? null : delta(avg, prevAvg)),
-    metricCard('Open critical risks', String(sum('critical'))),
-    metricCard('Open high risks', String(sum('high'))),
-    metricCard('Resolved since previous scan', String(resolved)),
-  ])
+/** A workload from the loaded pages, or rebuilt from saved results when it was opened from another tab. */
+function workloadById(id) {
+  if (state.known.has(id)) return state.known.get(id)
+  const entry = store.targetHistory(id)
+  return entry ? { id: entry.id ?? id, name: entry.name, domains: entry.domains || [] } : null
 }
 
 function statusCell(w, entry) {
@@ -135,10 +142,15 @@ async function loadPage(page) {
 }
 
 function refreshList() {
-  if (!state.user || location.hash === '#report') return
+  if (!state.user || currentTab() === 'report') return
   document.getElementById('workload-list')?.replaceWith(renderWorkloadList())
-  content.querySelector('.metrics')?.replaceWith(renderMetrics(store.loadAll()))
   renderActions()
+}
+
+function riskCell(counts) {
+  const total = SEVERITIES.reduce((n, k) => n + counts[k], 0)
+  const text = SEVERITIES.filter((k) => counts[k]).map((k) => `${counts[k]} ${k}`).join(', ') || 'No open risks'
+  return el('div', { class: 'cell-risks__wrap', title: text }, [severityBar(counts, { legend: false, height: 8 }), el('span', { class: 'azc-num cell-risks__total', text: String(total) })])
 }
 
 function messageRow(children) {
@@ -164,7 +176,7 @@ function renderWorkloadList() {
         },
       }),
     ])),
-    ...['Workload', 'Score', 'Change', 'Trend', 'Critical', 'High', 'Medium', 'Low', 'Last scan'].map((h) => el('th', { text: h })),
+    ...['Workload', 'Score', 'Change', 'Trend', 'Open risks', 'Last scan'].map((h) => el('th', { text: h })),
   ])
 
   const body = rows.map((w) => {
@@ -194,7 +206,7 @@ function renderWorkloadList() {
       el('td', {}, scoreTag(last?.summary.score)),
       el('td', {}, delta(last?.summary.score, previous(entry)?.summary.score)),
       el('td', {}, sparkline((entry?.scans || []).slice(-12).map((s) => s.summary.score))),
-      ...SEVERITIES.map((k) => el('td', { class: 'azc-num', text: counts ? String(counts[k]) : '—' })),
+      el('td', { class: 'cell-risks' }, counts ? riskCell(counts) : el('span', { class: 'azc-meta', text: '—' })),
       el('td', {}, statusCell(w, entry)),
     ])
   })
@@ -258,12 +270,41 @@ function setHeading({ title, description }) {
   pageDescription.textContent = description
 }
 
+function renderTabs(saved) {
+  const view = accountView(saved)
+  const counts = { risks: view.open.length || null, domains: view.entries.length ? domainRows(saved).length || null : null, workloads: state.total }
+  const active = currentTab()
+  return el(
+    'div',
+    { class: 'azc-tabs app-tabs', role: 'tablist', 'aria-label': 'Views' },
+    TABS.map((t) =>
+      el('button', { type: 'button', class: 'azc-tab', role: 'tab', 'aria-selected': String(t.id === active), onClick: () => go(t.id) }, [
+        el('span', { text: t.label }),
+        counts[t.id] != null ? el('span', { class: 'app-tabs__count', text: String(counts[t.id]) }) : null,
+      ]),
+    ),
+  )
+}
+
+const openRisks = (filter) => {
+  state.riskFilter = filter
+  go('risks')
+  window.scrollTo({ top: 0 })
+}
+
 function render() {
   if (!state.user) return
-  if (location.hash === '#report') return renderReportView()
+  const tab = currentTab()
+  if (tab === 'report') return renderReportView()
+  const saved = store.loadAll()
   setHeading(LIST_HEADING)
   renderActions()
-  content.replaceChildren(renderMetrics(store.loadAll()), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
+  let view
+  if (tab === 'workloads') view = [renderToolbar(), renderRunPanel() || '', renderWorkloadList()]
+  else if (tab === 'risks') view = [renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })]
+  else if (tab === 'domains') view = [renderDomains(saved, { onOpenWorkload: openDrawer })]
+  else view = [renderRunPanel() || '', renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })]
+  content.replaceChildren(renderTabs(saved), ...view)
   if (state.drawerId != null) renderDrawer()
 }
 
@@ -313,7 +354,7 @@ function refreshProgress() {
   if (frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
-    if (location.hash === '#report') return
+    if (currentTab() === 'report') return
     const panel = document.getElementById('run-panel')
     const next = renderRunPanel()
     if (panel && next) panel.replaceWith(next)
@@ -363,7 +404,7 @@ async function scanAll() {
 
 async function scan(ids) {
   if (state.running || !ids.length) return
-  const targets = ids.map((id) => state.known.get(id)).filter(Boolean)
+  const targets = ids.map(workloadById).filter(Boolean)
   state.running = true
   state.run = {
     total: targets.length,
@@ -373,7 +414,7 @@ async function scan(ids) {
     items: new Map(targets.map((w) => [w.id, { name: w.name, status: 'queued', steps: [], current: '' }])),
     expanded: new Map(),
   }
-  if (location.hash === '#report') location.hash = ''
+  if (!['overview', 'workloads'].includes(currentTab())) location.hash = 'workloads'
   render()
   document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains) })
@@ -454,6 +495,7 @@ function findingCard(f) {
     f.detail ? el('div', { class: 'finding__text', text: f.detail }) : null,
     f.evidence?.length ? el('ul', { class: 'finding__evidence' }, f.evidence.map((e) => el('li', { text: e }))) : null,
     f.status !== 'pass' ? el('div', { class: 'finding__text', text: f.recommendation }) : null,
+    f.status === 'fail' ? contractNote(contractNotice(f.id)) : null,
   ])
 }
 
@@ -462,7 +504,7 @@ function section(title, children) {
 }
 
 function renderDrawer() {
-  const w = state.known.get(state.drawerId)
+  const w = workloadById(state.drawerId)
   if (!w) return closeDrawer()
   const entry = store.targetHistory(w.id)
   const last = latest(entry)
@@ -494,6 +536,11 @@ function renderDrawer() {
       ]),
       sparkline(entry.scans.slice(-12).map((s) => s.summary.score), 120, 32),
     ]),
+    section('Controls', controlTiles(last.findings)),
+    (() => {
+      const rows = domainRows({ targets: { [w.id]: entry } })
+      return rows.length ? section(`Domains (${rows.length})`, domainCards(rows)) : null
+    })(),
     prev
       ? section('Since the previous scan', [
           el('p', { class: 'finding__text', text: `${diff.resolved.length} resolved, ${diff.added.length} new, ${diff.persisting.length} still open (previous scan ${formatDate(prev.at)}).` }),
@@ -540,8 +587,7 @@ function reportEntries() {
 function openReport(ids = null) {
   state.reportIds = ids
   closeDrawer()
-  if (location.hash === '#report') render()
-  else location.hash = 'report'
+  go('report')
   window.scrollTo({ top: 0 })
 }
 
@@ -554,11 +600,12 @@ function renderReportView() {
     description: `${state.account?.name || user?.name || 'Azion account'}${state.account?.clientId || user?.clientId ? ` · account ${state.account?.clientId || user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
   })
   actions.replaceChildren(
-    button('Back to workloads', () => ((state.reportIds = null), (location.hash = '')), 'outlined'),
+    button('Back to overview', () => ((state.reportIds = null), go('overview')), 'outlined'),
     button('Print', () => window.print(), 'secondary', { disabled: !entries.length }),
   )
   closeDrawer()
   content.replaceChildren(
+    renderTabs(store.loadAll()),
     entries.length
       ? buildReport({ entries })
       : el('div', { class: 'azc-card azc-empty' }, [el('span', { text: 'No scanned workload in this selection. Scan at least one workload to build the report.' })]),
@@ -620,7 +667,7 @@ function applySwitch(status) {
   state.switchStatus = status
   state.canSwitch = Boolean(status.available)
   state.switchReason = status.reason || (status.available ? null : 'console_unavailable')
-  if (location.hash !== '#report') renderActions()
+  if (currentTab() !== 'report') renderActions()
 }
 
 /**

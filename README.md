@@ -13,7 +13,9 @@ azion.config.mjs                 Storage, connector, Function, Application rules
 package.json
 public/
   index.html
-  app.js                         workload table, drawer, scan queue and progress, report view
+  app.js                         tabs, workload table, drawer, scan queue and progress, report view
+  views.js                       Overview, Risks and Domains tabs, control tiles, header strip
+  charts.js                      score gauge, severity bar, stacked rows, trend chart, badges (SVG, kit tokens)
   api.js                         Azion API v4 and v3 calls through the Function, pagination
   checks.js                      check catalog and scanner
   store.js                       localStorage history and scan diff
@@ -31,6 +33,20 @@ src/functions/
   switch-account.js              switch account through the Console session
   community-auth.js              kit session handler, never edit
 ```
+
+## Views
+
+Tabs live in the URL hash, so back, forward and shared links keep the view.
+
+| Tab | Hash | Shows |
+|---|---|---|
+| Overview | `#overview` | Account score gauge, open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, average score over time with good and at-risk bands, workloads with the lowest score |
+| Workloads | `#workloads` | The workload list with score, trend and an open-risk bar per row, selection and scans. The drawer shows control tiles (worst finding per control), the workload domains and every finding |
+| Risks | `#risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
+| Domains | `#domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
+| Report | `#report` | Printable report with the same charts, the domain table and one section per workload |
+
+Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `--text-*`, `--brand-orange`), so they follow the light and dark themes and print in color.
 
 ## Checks
 
@@ -62,7 +78,7 @@ src/functions/
 | `TLS-REDIRECT` | medium | HTTP ports open without a `redirect_http_to_https` rule | workload, application rules |
 | `TLS-CERT-EXP` | high when expired or 15 days or less, medium up to 30, low up to 60 | Certificate attached to the workload close to expiry. Automatic renewal (managed or Let's Encrypt) lowers 30 days or less to low and passes 31 to 60. Pending issuance is medium | workload, v4 certificate |
 | `TLS-CERT-HOST` | high | The domain presents a certificate that does not cover it, has expired or has an incomplete chain | site check |
-| `HDR-GRADE` | low for grade B, medium for C and D | Security headers of the home page, graded A to D by how many of six are missing or weak: HSTS with `max-age`, CSP without `unsafe-inline`, `unsafe-eval` or a bare `*`, X-Frame-Options or `frame-ancestors`, `nosniff`, Referrer-Policy, Permissions-Policy. Graded only on 2xx or 3xx answers. A JSON answer is graded only on HSTS and `nosniff` (A, B or C) | site check |
+| `HDR-GRADE` | low for grade B, medium for C and D | Security headers of the home page, graded A to D by how many of six are missing or weak: HSTS with `max-age`, CSP without `unsafe-inline`, `unsafe-eval` or a bare `*`, X-Frame-Options or `frame-ancestors`, `nosniff`, Referrer-Policy, Permissions-Policy. Graded only on 2xx or 3xx answers. A JSON answer is graded only on HSTS and `nosniff` (A, B or C), and a redirect only on HSTS (A or B) | site check |
 | `HDR-LEAK` | low | `X-Powered-By`, or a `Server` header with a version (Azion's own Server header is ignored) | site check |
 | `DNS-AZION` | high, low when the name does not resolve | The domain resolves to another destination or a private address instead of Azion. Only A records is inconclusive, because an Edge DNS ANAME answers the same way | site check, dns.google |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
@@ -71,7 +87,11 @@ Score: severity-weighted share of evaluated checks that passed (critical 25, hig
 
 ## Static content
 
-A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect. When a workload is marked as static content only, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable and `FW-NETLIST` rises to medium, since blocking at the edge by network list is the control that matters there. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect, so the app never recommends them there. When a workload is marked as static content only, every WAF check (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`, `WAF-SENS`, `WAF-EXC-COUNT`, `WAF-EXC-BROAD`), `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable, `FW-NETLIST` rises to medium, and `FW-MISSING` recommends a Firewall with Deny or Drop rules by Network List only. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+
+## Contract notice
+
+Fixes that enable or widen a contracted product add consumption. Their recommendation carries a notice to check the contract (is the product included?) and the contracted reservation, if any, before enabling it: WAF (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`), Bot Manager and Functions (`BOT-NONE`, `BOT-MODE`), Firewall (`FW-MISSING`, `FW-INACTIVE`) and Origin Shield (`ORG-SHIELD`, `ORG-ACL`). The list is `BILLABLE` in `public/checks.js`.
 
 ## Site check
 
@@ -82,7 +102,7 @@ For each workload domain (up to 10, wildcards skipped), `POST /api/site-check` r
 | HTTPS request | `GET https://<domain>/`, no redirects followed, 8 s timeout | `TLS-CERT-HOST`, `HDR-GRADE`, `HDR-LEAK` |
 | DNS | `dns.google` DNS-over-HTTPS, type A with the CNAME chain | `DNS-AZION` |
 
-The Function receives only a workload id, reads the workload with the caller's credentials and checks only its domains. Only the graded headers, `Content-Type`, `Server` and `X-Powered-By` reach the browser, never cookies or the body. The DNS test follows the "External checks" checkbox, which also controls check-host.net. The HTTPS request leaves from Azion infrastructure, so a Firewall rule that drops Azion addresses makes it inconclusive, not a risk.
+The Function receives only a workload id, reads the workload with the caller's credentials and checks only its domains. Only the graded headers, `Content-Type`, `Location` (without query string), `Server` and `X-Powered-By` reach the browser, never cookies or the body. The DNS test follows the "External checks" checkbox, which also controls check-host.net. The HTTPS request leaves from Azion infrastructure, so a Firewall rule that drops Azion addresses makes it inconclusive, not a risk.
 
 ## Origin probe
 
@@ -149,7 +169,7 @@ While a scan runs, a progress panel above the table lists each workload (queued,
 
 ## Report
 
-"Report" (page actions, drawer or user menu) opens the report at `#report`, in the page. It covers the selected workloads, the drawer workload, or every scanned workload when none is selected. It shows the executive summary, account score evolution, top risks, per-workload evolution, changes since the previous scan, open risks with recommendations, inconclusive checks and passed controls. "Print" uses the browser print dialog with the light theme.
+The Report tab (also in the drawer and the user menu) opens the report at `#report`, in the page. It covers the selected workloads, the drawer workload, or every scanned workload when none is selected. It shows the executive summary (score gauge, open risks by severity, "Fix first", risks by control, average score over time, domain table) and, per workload, control tiles, score evolution, changes since the previous scan, open risks with recommendations, inconclusive checks, passed controls and checks not applicable to static content. "Print" uses the browser print dialog with the light theme.
 
 ## Deploy
 

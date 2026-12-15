@@ -18,6 +18,11 @@ export function el(tag, attrs = {}, children = []) {
 
 const SEVERITY_TAG = { critical: 'danger', high: 'warning', medium: 'info', low: '' }
 
+/** Notice next to recommendations that add consumption of a contracted product. */
+export function contractNote(text) {
+  return text ? el('p', { class: 'contract-note' }, [el('strong', { text: 'Contract: ' }), text]) : null
+}
+
 export function severityTag(severity) {
   const mod = SEVERITY_TAG[severity]
   return el('span', { class: `azc-tag${mod ? ` azc-tag--${mod}` : ''}`, text: severity })

@@ -1,6 +1,8 @@
-import { SEVERITIES } from './checks.js'
+import { SEVERITIES, contractNotice } from './checks.js'
 import { diffScans } from './store.js'
-import { el, severityTag, scoreTag, formatDate, scoreChart } from './ui.js'
+import { el, severityTag, scoreTag, formatDate, contractNote } from './ui.js'
+import { scoreGauge, severityBar, stackedRows, trendChart } from './charts.js'
+import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable } from './views.js'
 
 const NOT_AUTOMATED = [
   ['Access Control', 'Admin services restricted to authorized networks and identities, MFA and least-privilege tokens.'],
@@ -24,19 +26,6 @@ function signed(n) {
   return n == null ? '—' : n > 0 ? `+${n}` : String(n)
 }
 
-/** Average of each workload's latest score as of the end of each day with at least one scan. */
-function accountTimeline(entries) {
-  const days = [...new Set(entries.flatMap((e) => e.scans.map((s) => s.at.slice(0, 10))))].sort()
-  return days.map((day) => {
-    const end = `${day}T23:59:59.999Z`
-    const scores = entries
-      .map((e) => [...e.scans].reverse().find((s) => s.at <= end))
-      .filter(Boolean)
-      .map((s) => s.summary.score)
-    return { label: day.slice(5), value: Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) }
-  })
-}
-
 function findingBlock(f) {
   return el('div', { class: 'report-finding' }, [
     el('div', { class: 'azc-row' }, [severityTag(f.severity), el('span', { class: 'azc-tag', text: f.control }), el('strong', { text: f.title })]),
@@ -44,6 +33,7 @@ function findingBlock(f) {
     f.detail ? el('p', { text: f.detail }) : null,
     f.evidence?.length ? el('ul', { class: 'finding__evidence' }, f.evidence.map((e) => el('li', { text: e }))) : null,
     el('p', {}, [el('strong', { text: 'Recommendation: ' }), f.recommendation]),
+    f.status === 'fail' ? contractNote(contractNotice(f.id)) : null,
   ])
 }
 
@@ -67,7 +57,8 @@ function targetSection(entry) {
       prev ? ` (${signed(scan.summary.score - prev.summary.score)} since ${formatDate(prev.at, false)})` : ' (first scan)',
       `. Open risks: ${c.critical} critical, ${c.high} high, ${c.medium} medium, ${c.low} low. ${c.pass} controls passed.`,
     ]),
-    entry.scans.length > 1 ? scoreChart(entry.scans.map((s) => ({ label: s.at.slice(5, 10), value: s.summary.score }))) : null,
+    controlTiles(scan.findings),
+    entry.scans.length > 1 ? trendChart(entry.scans.slice(-12).map((s) => ({ label: s.at.slice(5, 10).split('-').reverse().join('/'), value: s.summary.score })), { height: 150 }) : null,
     el('h3', { text: 'Evolution' }),
     table(
       ['Scan', 'Score', 'Critical', 'High', 'Medium', 'Low', 'Passed'],
@@ -113,18 +104,32 @@ export function buildReport({ entries }) {
       added += d.added.length
     }
   }
-  const timeline = accountTimeline(scanned)
+  const targets = Object.fromEntries(scanned.map((e) => [e.id, e]))
+  const view = accountView({ targets })
+  const groups = riskGroups(view.open)
+  const trend = scoreTrend(scanned)
+  const domains = domainRows({ targets })
+  const totalOpen = SEVERITIES.reduce((n, k) => n + totals[k], 0)
 
   return el('div', { class: 'report' }, [
     el('section', { class: 'azc-card' }, [
     el('h2', { text: 'Executive summary' }),
-    el('p', { text: 'Hardening checks against AI-driven automated attacks: Origin Shield, WAF in Blocking, Bot Manager, rate limiting, network lists and TLS.' }),
-    el('p', {}, ['Average score ', scoreTag(avg), ` across ${scanned.length} workload${scanned.length === 1 ? '' : 's'}.`]),
-    el('p', {
-      text: `Open risks: ${totals.critical} critical, ${totals.high} high, ${totals.medium} medium, ${totals.low} low. Since the previous scan of each workload: ${resolved} resolved, ${added} new.`,
-    }),
-    timeline.length > 1 ? el('h3', { text: 'Account score evolution' }) : null,
-    timeline.length > 1 ? scoreChart(timeline) : null,
+    el('div', { class: 'report-hero' }, [
+      scoreGauge(avg, { size: 200, caption: 'Average score' }),
+      el('div', { class: 'hero__body' }, [
+        el('p', { class: 'hero__headline' }, [el('strong', { text: `${totalOpen} open risk${totalOpen === 1 ? '' : 's'}` }), ` across ${scanned.length} workload${scanned.length === 1 ? '' : 's'}`, totals.critical ? el('span', { class: 'hero__alert', text: ` · ${totals.critical} critical` }) : null]),
+        severityBar(totals, { height: 14 }),
+        el('p', { class: 'azc-meta', text: `Since the previous scan of each workload: ${resolved} resolved, ${added} new. Checks: Origin Shield, Firewall rules and order, WAF in Blocking, Bot Manager mode, rate limiting, network lists, TLS and certificates, security headers and DNS.` }),
+      ]),
+    ]),
+    el('div', { class: 'report-grid' }, [
+      el('div', {}, [el('h3', { text: 'Fix first' }), groups.length ? fixFirstList(groups) : el('p', { text: 'No open risks.' })]),
+      el('div', {}, [el('h3', { text: 'Risks by control' }), groups.length ? stackedRows(controlRows(view.open)) : el('p', { text: 'Nothing open.' })]),
+    ]),
+    trend.length > 1 ? el('h3', { text: 'Average score over time' }) : null,
+    trend.length > 1 ? trendChart(trend) : null,
+    domains.length ? el('h3', { text: `Domains (${domains.length})` }) : null,
+    domains.length ? domainTable(domains) : null,
     el('h3', { text: 'Workloads' }),
     table(
       ['Workload', 'First scan', 'Previous', 'Latest', 'Change', 'Critical', 'High'],
@@ -134,24 +139,6 @@ export function buildReport({ entries }) {
         const prev = previous(e)?.summary.score
         return [e.name, String(first), prev == null ? '—' : String(prev), String(last), signed(e.scans.length > 1 ? last - first : null), String(latest(e).summary.counts.critical), String(latest(e).summary.counts.high)]
       }),
-    ),
-    el('h3', { text: 'Top risks' }),
-    table(
-      ['Severity', 'Risk', 'Workloads'],
-      Object.values(
-        scanned
-          .flatMap((e) => latest(e).findings.filter((f) => f.status === 'fail').map((f) => ({ ...f, workload: e.name })))
-          .reduce((acc, f) => {
-            const k = `${f.severity}|${f.id}`
-            acc[k] ??= { severity: f.severity, title: f.title, workloads: new Set() }
-            acc[k].workloads.add(f.workload)
-            return acc
-          }, {}),
-      )
-        .sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || b.workloads.size - a.workloads.size)
-        .slice(0, 12)
-        .map((r) => [severityTag(r.severity), r.title, String(r.workloads.size)])
-        .concat(totals.critical + totals.high + totals.medium + totals.low ? [] : [['—', 'No open risks', '—']]),
     ),
     el('h3', { text: 'Method' }),
     el('p', {

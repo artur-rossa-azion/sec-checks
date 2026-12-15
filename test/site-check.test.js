@@ -12,7 +12,7 @@ function fakeUpstreams() {
     fake.calls.push({ url, init })
     if (url === 'https://api.azion.com/v4/workspace/workloads/10') {
       if (init.headers?.authorization !== 'Token GOOD') return new Response('', { status: 401 })
-      return Response.json({ data: { id: 10, domains: ['shop.example.com', '*.example.com', 'bad host', 'expired.example.com'] } })
+      return Response.json({ data: { id: 10, domains: ['shop.example.com', '*.example.com', 'bad host', 'expired.example.com', 'moved.example.com'] } })
     }
     if (url === 'https://api.azion.com/v4/workspace/workloads/11') return new Response('', { status: 404 })
     if (url.startsWith('https://dns.google/resolve?name=shop.example.com')) return Response.json({ Status: 0, Answer: [{ type: 5, data: 'abc.map.azionedge.net.' }, { type: 1, data: '200.1.1.1' }] })
@@ -20,6 +20,7 @@ function fakeUpstreams() {
     if (url === 'https://shop.example.com/') {
       return new Response('<html>', { status: 200, headers: { 'strict-transport-security': 'max-age=1', 'set-cookie': 'session=secret', 'x-powered-by': 'PHP/8.1' } })
     }
+    if (url === 'https://moved.example.com/') return new Response('', { status: 301, headers: { location: 'https://www.example.com/login?token=secret#x' } })
     if (url === 'https://expired.example.com/') throw new TypeError('fetch failed', { cause: { code: 'CERT_HAS_EXPIRED', message: 'certificate has expired' } })
     throw new Error(`unexpected upstream call: ${url}`)
   }
@@ -46,9 +47,9 @@ describe('POST /api/site-check', () => {
     const res = await handle(post({ workloadId: 10 }))
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body.domains.map((d) => d.host), ['shop.example.com', 'expired.example.com'])
+    assert.deepEqual(body.domains.map((d) => d.host), ['shop.example.com', 'expired.example.com', 'moved.example.com'])
     const fetched = fake.calls.map((c) => c.url).filter((u) => u.startsWith('https://') && !u.includes('api.azion.com') && !u.includes('dns.google'))
-    assert.deepEqual(fetched.sort(), ['https://expired.example.com/', 'https://shop.example.com/'])
+    assert.deepEqual(fetched.sort(), ['https://expired.example.com/', 'https://moved.example.com/', 'https://shop.example.com/'])
   })
 
   test('returns only whitelisted headers, never cookies', async () => {
@@ -57,6 +58,11 @@ describe('POST /api/site-check', () => {
     assert.equal(shop.http.status, 200)
     assert.deepEqual(Object.keys(shop.http.headers).sort(), ['content-type', 'strict-transport-security', 'x-powered-by'])
     assert.equal(shop.dns.state, 'azion')
+  })
+
+  test('redirect targets lose their query string and fragment', async () => {
+    const body = await (await handle(post({ workloadId: 10 }))).json()
+    assert.equal(body.domains.find((d) => d.host === 'moved.example.com').http.headers.location, 'https://www.example.com/login')
   })
 
   test('certificate errors are reported as TLS problems', async () => {

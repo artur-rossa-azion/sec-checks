@@ -15,6 +15,7 @@ const HEADERS = [
   'server',
   'x-powered-by',
   'content-type',
+  'location',
 ]
 const AZION_TARGET = /(^|\.)azion(edge|cdn)?\.(net|com|app)$|\.azion\./i
 const PRIVATE_IP = /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/
@@ -97,7 +98,8 @@ async function fetchHome(host) {
     const headers = {}
     for (const name of HEADERS) {
       const value = res.headers.get(name)
-      if (value) headers[name] = value.slice(0, 300)
+      // A redirect target may carry a token in its query string; only scheme, host and path reach the browser.
+      if (value) headers[name] = (name === 'location' ? value.split(/[?#]/)[0] : value).slice(0, 300)
     }
     return { status: res.status, headers }
   } catch (error) {

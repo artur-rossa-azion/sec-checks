@@ -1,6 +1,6 @@
 import { test, describe, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { createScanner, classifyBotInstance, ruleOrder, oddConditions, certificateRisk, gradeHeaders, looksStatic, summarize } from '../public/checks.js'
+import { createScanner, classifyBotInstance, ruleOrder, oddConditions, certificateRisk, gradeHeaders, looksStatic, summarize, contractNotice } from '../public/checks.js'
 
 const DAY = 864e5
 const NOW = Date.parse('2026-12-15T12:00:00Z')
@@ -89,6 +89,10 @@ describe('gradeHeaders uses the six-header scale', () => {
     assert.equal(g.grade, 'B')
   })
   test('nothing is D', () => assert.equal(gradeHeaders({}).grade, 'D'))
+  test('a redirect is graded only on HSTS', () => {
+    assert.equal(gradeHeaders({ 'content-type': 'text/html' }, 301).grade, 'B')
+    assert.equal(gradeHeaders({ 'strict-transport-security': 'max-age=31536000' }, 302).grade, 'A')
+  })
   test('a JSON API is graded only on HSTS and nosniff', () => {
     assert.equal(gradeHeaders({ 'content-type': 'application/json', 'strict-transport-security': 'max-age=1', 'x-content-type-options': 'nosniff' }).grade, 'A')
     assert.equal(gradeHeaders({ 'content-type': 'application/json; charset=utf-8' }).grade, 'C')
@@ -105,6 +109,14 @@ test('looksStatic recognizes asset workloads by name or domain', () => {
   assert.equal(looksStatic('shop', ['img.example.com']), true)
   assert.equal(looksStatic('loja', ['www.example.com']), false)
   assert.equal(looksStatic('statistics'), false)
+})
+
+test('checks that add consumption carry a contract notice, others do not', () => {
+  assert.match(contractNotice('WAF-MODE'), /contract.*WAF.*reservation/)
+  assert.match(contractNotice('BOT-NONE'), /Bot Manager and Functions/)
+  assert.match(contractNotice('ORG-SHIELD'), /Origin Shield/)
+  assert.equal(contractNotice('TLS-MIN'), null)
+  assert.equal(contractNotice('HDR-GRADE'), null)
 })
 
 test('not applicable checks are left out of the score', () => {
@@ -207,6 +219,16 @@ describe('scanWorkload', () => {
     assert.equal(byId(result.findings, 'FW-NETLIST')[0].severity, 'medium')
     assert.equal(result.static, true)
     assert.ok(result.summary.counts.not_applicable >= 4)
+  })
+
+  test('static workloads never get WAF or Bot Manager recommendations, even without a firewall', async () => {
+    const wl = { ...WORKLOAD, id: 13, name: 'static-assets', tls: {} }
+    const result = await createScanner({ isStatic: () => true }).scanWorkload(wl)
+    const missing = byId(result.findings, 'FW-MISSING')[0]
+    assert.equal(missing.status, 'fail')
+    assert.doesNotMatch(missing.recommendation, /WAF in Blocking|with WAF/)
+    assert.match(missing.recommendation, /Network Lists/)
+    for (const f of result.findings.filter((f) => f.status === 'fail')) assert.doesNotMatch(f.id, /^(WAF|BOT)-|FW-RATE/, `${f.id} is recommended on a static workload`)
   })
 
   test('a certificate the user cannot read is inconclusive, not a risk', async () => {
