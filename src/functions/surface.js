@@ -2,6 +2,8 @@ import { workloadHosts, resolve } from './site-check.js'
 
 const AZION_V4 = 'https://api.azion.com/v4'
 const CRT = 'https://crt.sh/'
+// crt.sh is often overloaded (502, 503); CertSpotter, the source the SA Agent flow also uses, answers the same question.
+const CERTSPOTTER = 'https://api.certspotter.com/v1/issuances'
 const MAX_APEX = 5
 const MAX_NAMES = 60
 const CRT_TIMEOUT_MS = 20000
@@ -34,18 +36,34 @@ export function namesFromCrt(rows, apex) {
   return [...out]
 }
 
-async function crt(apex) {
+/** Host names under apex from CertSpotter issuances ({ dns_names: [] }). */
+export function namesFromCertspotter(rows, apex) {
+  return namesFromCrt((Array.isArray(rows) ? rows : []).map((r) => ({ name_value: (r?.dns_names || []).join('\n') })), apex)
+}
+
+async function getJson(url, label) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), CRT_TIMEOUT_MS)
   try {
-    const res = await fetch(`${CRT}?q=${encodeURIComponent(`%.${apex}`)}&output=json&exclude=expired`, { headers: { accept: 'application/json', 'user-agent': 'sec-checks-surface/1' }, signal: controller.signal })
-    if (!res.ok) return { error: `crt.sh returned ${res.status}` }
-    return { names: namesFromCrt(await res.json(), apex) }
+    const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'sec-checks-surface/1' }, signal: controller.signal })
+    if (!res.ok) return { error: `${label} returned ${res.status}` }
+    return { body: await res.json() }
   } catch (error) {
-    return { error: error.name === 'AbortError' ? 'crt.sh did not answer in time' : `crt.sh unreachable: ${String(error.message || error).slice(0, 80)}` }
+    return { error: error.name === 'AbortError' ? `${label} did not answer in time` : `${label} unreachable: ${String(error.message || error).slice(0, 80)}` }
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** Names seen in Certificate Transparency for apex: crt.sh, once more on a server error, then CertSpotter. */
+async function crt(apex) {
+  const crtUrl = `${CRT}?q=${encodeURIComponent(`%.${apex}`)}&output=json&exclude=expired`
+  let r = await getJson(crtUrl, 'crt.sh')
+  if (r.error && / 5\d\d$/.test(r.error)) r = await getJson(crtUrl, 'crt.sh')
+  if (!r.error) return { names: namesFromCrt(r.body, apex), source: 'crt.sh' }
+  const cs = await getJson(`${CERTSPOTTER}?domain=${encodeURIComponent(apex)}&include_subdomains=true&expand=dns_names`, 'CertSpotter')
+  if (!cs.error) return { names: namesFromCertspotter(cs.body, apex), source: 'CertSpotter' }
+  return { error: `${r.error}; ${cs.error}` }
 }
 
 /**
@@ -87,13 +105,21 @@ export function createSurface(auth, { prefix = '/api/surface' } = {}) {
       if (apex && !AZION_DOMAIN.test(apex)) counts.set(apex, (counts.get(apex) || 0) + 1)
     }
     const apexes = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_APEX).map(([apex]) => apex)
-    const lookups = await Promise.all(apexes.map(async (apex) => ({ apex, ...(await crt(apex)) })))
+    // Two lookups at a time: crt.sh and CertSpotter rate-limit (429) bursts from one address.
+    const lookups = new Array(apexes.length)
+    let next = 0
+    await Promise.all(Array.from({ length: Math.min(2, apexes.length) }, async () => {
+      while (next < apexes.length) {
+        const i = next++
+        lookups[i] = { apex: apexes[i], ...(await crt(apexes[i])) }
+      }
+    }))
     const candidates = []
     for (const l of lookups) for (const name of l.names || []) if (!known.has(name) && !candidates.some((c) => c.host === name)) candidates.push({ host: name, apex: l.apex })
     const checked = candidates.slice(0, MAX_NAMES)
     const resolved = await Promise.all(checked.map(async (c) => ({ ...c, dns: await resolve(c.host) })))
     return json({
-      apexes: lookups.map((l) => ({ apex: l.apex, names: l.names?.length ?? 0, error: l.error || null })),
+      apexes: lookups.map((l) => ({ apex: l.apex, names: l.names?.length ?? 0, source: l.source || null, error: l.error || null })),
       known: known.size,
       discovered: resolved,
       skipped: candidates.length - checked.length,

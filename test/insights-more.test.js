@@ -1,7 +1,7 @@
 import { test, describe, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { wafOutcome, summarizeWaf, summarizeTraffic, dayWindows, families } from '../public/activity.js'
-import { registrable, namesFromCrt, createSurface } from '../src/functions/surface.js'
+import { registrable, namesFromCrt, namesFromCertspotter, createSurface } from '../src/functions/surface.js'
 import { createCommunityAuth } from '../src/functions/community-auth.js'
 import { scanAccount } from '../public/account-checks.js'
 import { pillarScores } from '../public/views.js'
@@ -70,6 +70,21 @@ describe('attack surface from Certificate Transparency', () => {
     assert.deepEqual(body.apexes.map((a) => a.apex), ['example.com'], 'Azion domains are not searched')
     assert.deepEqual(body.discovered.map((d) => [d.host, d.dns.state]), [['legacy.example.com', 'other']])
     assert.ok(!calls.some((u) => u.includes('www.example.com') && u.includes('dns.google')), 'known workload names are not resolved')
+  })
+  test('falls back to CertSpotter when crt.sh keeps failing', async () => {
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://api.azion.com/v4/workspace/workloads')) return Response.json({ results: [{ domains: ['www.example.com'] }] })
+      if (url.startsWith('https://crt.sh/')) return new Response('', { status: 502 })
+      if (url.startsWith('https://api.certspotter.com/')) return Response.json([{ dns_names: ['www.example.com', '*.example.com', 'vpn.example.com'] }])
+      if (url.startsWith('https://dns.google/')) return Response.json({ Status: 3 })
+      throw new Error(`unexpected ${url}`)
+    }
+    const handle = createSurface(createCommunityAuth({ userAgent: 'test/1' }))
+    const body = await (await handle(new Request('http://localhost/api/surface', { method: 'POST', headers: { cookie: 'azc_pt=GOOD' }, body: '{}' }))).json()
+    assert.equal(body.apexes[0].source, 'CertSpotter')
+    assert.deepEqual(body.discovered.map((d) => [d.host, d.dns.state]), [['vpn.example.com', 'nx']])
+    assert.deepEqual(namesFromCertspotter([{ dns_names: ['a.example.com', 'b.other.com'] }], 'example.com'), ['a.example.com'])
   })
   test('401 without a session, GET is not served', async () => {
     const handle = createSurface(createCommunityAuth({ userAgent: 'test/1' }))
