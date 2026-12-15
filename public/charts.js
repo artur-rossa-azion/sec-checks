@@ -112,3 +112,109 @@ export function trendChart(points, { width = 640, height = 180 } = {}) {
 export function badge(text, tone = 'none', title) {
   return el('span', { class: `badge badge--${tone}`, text, title })
 }
+
+/**
+ * Radar of 0 to 100 scores, one axis per pillar, with the 60 and 85 bands drawn as rings so a glance says where the
+ * account is weak. Axes: [{ label, value }] with value null for a pillar that was not evaluated.
+ */
+export function radarChart(axes, { size = 360, values = false } = {}) {
+  const cx = size / 2
+  const cy = size / 2
+  const r = size / 2 - 78
+  const n = axes.length
+  const point = (i, v) => {
+    const a = -Math.PI / 2 + (2 * Math.PI * i) / n
+    return [cx + Math.cos(a) * r * (v / 100), cy + Math.sin(a) * r * (v / 100)]
+  }
+  const root = svg('svg', { class: 'radar', viewBox: `0 0 ${size} ${size}`, width: '100%', role: 'img', 'aria-label': axes.map((a) => `${a.label} ${a.value ?? 'not evaluated'}`).join(', ') })
+  for (const [v, cls] of [[100, 'radar__ring'], [85, 'radar__ring radar__ring--good'], [60, 'radar__ring radar__ring--poor']]) {
+    root.append(svg('polygon', { points: axes.map((_, i) => point(i, v).join(',')).join(' '), class: cls }))
+  }
+  axes.forEach((a, i) => {
+    const [x, y] = point(i, 100)
+    root.append(svg('line', { x1: cx, y1: cy, x2: x, y2: y, class: 'radar__axis' }))
+    const [lx, ly] = point(i, 122)
+    const anchor = Math.abs(lx - cx) < 8 ? 'middle' : lx > cx ? 'start' : 'end'
+    root.append(svg('text', { x: lx, y: ly, 'text-anchor': anchor, class: 'radar__label' }, a.label))
+    // Values are left to the list beside the chart unless asked for, so each score shows once.
+    if (values) root.append(svg('text', { x: lx, y: ly + 15, 'text-anchor': anchor, class: `radar__value radar__value--${scoreBand(a.value).tone}` }, a.value == null ? 'n/a' : String(a.value)))
+  })
+  const shown = axes.map((a, i) => point(i, a.value ?? 0))
+  root.append(svg('polygon', { points: shown.map((p) => p.join(',')).join(' '), class: 'radar__area' }))
+  shown.forEach(([x, y], i) => axes[i].value != null && root.append(svg('circle', { cx: x, cy: y, r: 4, class: `radar__dot radar__dot--${scoreBand(axes[i].value).tone}` })))
+  return root
+}
+
+/**
+ * Vertical stacked bars per day. parts: [{ key, label, cls }] drawn bottom up; points: [{ label, [key]: number }].
+ * format turns an axis or tooltip value into text.
+ */
+export function stackedDays(points, parts, { width = 720, height = 220, format = String } = {}) {
+  const pad = { top: 16, right: 12, bottom: 28, left: 56 }
+  const innerW = width - pad.left - pad.right
+  const innerH = height - pad.top - pad.bottom
+  const totals = points.map((p) => parts.reduce((n, k) => n + (p[k.key] || 0), 0))
+  const max = Math.max(1, ...totals)
+  const y = (v) => pad.top + innerH - (v / max) * innerH
+  const root = svg('svg', { class: 'days', viewBox: `0 0 ${width} ${height}`, width: '100%', role: 'img', 'aria-label': points.map((p, i) => `${p.label}: ${parts.map((k) => `${format(p[k.key] || 0)} ${k.label}`).join(', ')}`).join('; ') })
+  for (const f of [0, 0.5, 1]) {
+    root.append(svg('line', { x1: pad.left, x2: width - pad.right, y1: y(max * f), y2: y(max * f), class: 'days__grid' }))
+    root.append(svg('text', { x: pad.left - 8, y: y(max * f) + 4, 'text-anchor': 'end', class: 'days__axis' }, format(max * f)))
+  }
+  const slot = innerW / Math.max(1, points.length)
+  const bw = Math.min(44, slot * 0.62)
+  points.forEach((p, i) => {
+    const x = pad.left + slot * i + (slot - bw) / 2
+    let base = 0
+    const g = svg('g', {})
+    for (const k of parts) {
+      const v = p[k.key] || 0
+      if (!v) continue
+      const top = y(base + v)
+      const rect = svg('rect', { x, y: top, width: bw, height: Math.max(1, y(base) - top), class: k.cls })
+      rect.append(svg('title', {}, `${p.label} · ${k.label}: ${format(v)}`))
+      g.append(rect)
+      base += v
+    }
+    root.append(g)
+    root.append(svg('text', { x: x + bw / 2, y: height - 8, 'text-anchor': 'middle', class: 'days__axis' }, p.label))
+  })
+  return root
+}
+
+/** Donut of parts [{ label, value, cls }] with a big centre value and caption. */
+export function donut(parts, { size = 160, center = '', caption = '' } = {}) {
+  const total = parts.reduce((n, p) => n + (p.value || 0), 0)
+  const r = size / 2 - 14
+  const c = 2 * Math.PI * r
+  const root = svg('svg', { class: 'donut', viewBox: `0 0 ${size} ${size}`, width: size, role: 'img', 'aria-label': parts.map((p) => `${p.label} ${p.value}`).join(', ') })
+  root.append(svg('circle', { cx: size / 2, cy: size / 2, r, class: 'donut__track' }))
+  let offset = 0
+  for (const p of parts) {
+    if (!p.value || !total) continue
+    const len = (p.value / total) * c
+    const arc = svg('circle', { cx: size / 2, cy: size / 2, r, class: `donut__part ${p.cls}`, 'stroke-dasharray': `${Math.max(0, len - 2)} ${c}`, 'stroke-dashoffset': -offset, transform: `rotate(-90 ${size / 2} ${size / 2})` })
+    arc.append(svg('title', {}, `${p.label}: ${p.value}`))
+    root.append(arc)
+    offset += len
+  }
+  root.append(svg('text', { x: size / 2, y: size / 2 + 4, 'text-anchor': 'middle', class: 'donut__center' }, center))
+  if (caption) root.append(svg('text', { x: size / 2, y: size / 2 + 24, 'text-anchor': 'middle', class: 'donut__caption' }, caption))
+  return root
+}
+
+/** Horizontal bars of plain values. rows: [{ label, value, cls?, note? }], scaled to the largest. */
+export function valueRows(rows, { format = String } = {}) {
+  const max = Math.max(1, ...rows.map((r) => r.value || 0))
+  return el(
+    'div',
+    { class: 'hbars' },
+    rows.map((r) =>
+      el('div', { class: 'hbars__row hbars__row--wide' }, [
+        el('span', { class: 'hbars__label', text: r.label, title: r.label }),
+        el('div', { class: 'hbars__track' }, el('div', { class: `hbars__plain ${r.cls || ''}`, style: `width:${((r.value || 0) / max) * 100}%` })),
+        el('span', { class: 'hbars__value', text: r.note || format(r.value || 0) }),
+      ]),
+    ),
+  )
+}

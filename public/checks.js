@@ -28,6 +28,7 @@ export const BILLABLE = {
   'WAF-OFF': 'WAF',
   'WAF-COVERAGE': 'WAF',
   'FW-TRAFFIC': 'Firewall',
+  'FW-DDOS': 'Firewall',
   'BOT-NONE': 'Bot Manager',
   'BOT-MODE': 'Bot Manager',
   'FW-MISSING': 'Firewall',
@@ -64,6 +65,9 @@ export const ACTIONS = {
   'WAF-SCOPE': 'Extend the WAF to every path',
   'WAF-OFF': 'Activate the inactive WAF rules',
   'WAF-COVERAGE': 'Inspect the traffic the WAF does not reach',
+  'FW-NORULES': 'Add active rules to the empty Firewall',
+  'FW-DDOS': 'Enable DDoS Protection',
+  'GOV-DEBUG': 'Turn off debug mode',
   'FW-TRAFFIC': 'Run every request through the Firewall',
   'WAF-EXC-COUNT': 'Review the WAF exceptions',
   'WAF-EXC-BROAD': 'Narrow the broad WAF exceptions',
@@ -290,6 +294,27 @@ export const CHECKS = {
     pass: 'Most traffic is inspected by the WAF',
     recommendation:
       'Compare the WAF rule criteria with the hosts and paths that receive traffic, and extend the rule to the dynamic ones (pages, APIs, login, search). Static files left out of the WAF on purpose also count as not inspected, so a share below 100% can be expected.',
+  },
+  'FW-NORULES': {
+    control: 'Firewall',
+    severity: 'high',
+    title: 'Firewall has no active rule',
+    pass: 'Firewall has active rules',
+    recommendation: 'Add rules to the Firewall (WAF, rate limiting, Bot Manager, blocks by Network List) or activate the existing ones. An active Firewall without active rules inspects and blocks nothing.',
+  },
+  'FW-DDOS': {
+    control: 'Firewall',
+    severity: 'medium',
+    title: 'DDoS Protection module disabled',
+    pass: 'DDoS Protection module enabled',
+    recommendation: 'Enable the DDoS Protection module on the Firewall, so volumetric and protocol attacks are absorbed at the edge before they reach the application.',
+  },
+  'GOV-DEBUG': {
+    control: 'Governance',
+    severity: 'low',
+    title: 'Debug mode enabled',
+    pass: 'Debug mode disabled',
+    recommendation: 'Disable debug on the Application and the Firewall in production. Debug adds response headers that describe the configuration and help reconnaissance.',
   },
   'FW-TRAFFIC': {
     control: 'Firewall',
@@ -779,17 +804,23 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
         return links
       })) || {}
 
+    // Debug is reported once per workload, naming every resource that has it on.
+    const debugOn = []
+    let fwActive
     if (fwId != null) {
       const fwRes = { type: 'firewall', id: fwId, name: `Firewall #${fwId}` }
 
       await step('Firewall modules', async (log) => {
         const fw = await getOne(`/v4/workspace/firewalls/${fwId}`)
+        fwActive = fw?.active
         fwRes.name = fw?.name || fwRes.name
         const modules = fw?.modules || {}
         const onOff = (v) => (v === false ? 'off' : 'on')
         log(`${fwRes.name}: firewall ${onOff(fw?.active)} · WAF module ${onOff(modules.waf?.enabled)} · Network Protection ${onOff(modules.network_protection?.enabled)}`)
         findings.push(check(fw?.active === false, 'FW-INACTIVE', fwRes))
         findings.push(check(modules.network_protection?.enabled === false, 'FW-NETPROT', fwRes))
+        if (typeof modules.ddos_protection?.enabled === 'boolean') findings.push(check(!modules.ddos_protection.enabled, 'FW-DDOS', fwRes))
+        if (fw?.debug === true) debugOn.push(`Firewall "${fwRes.name}"`)
         findings.push(check(modules.waf?.enabled === false, 'WAF-MODULE', fwRes))
       })
 
@@ -800,6 +831,7 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
           const wafRules = behaviorsOf(list, 'set_waf', 'set_waf_ruleset')
           const inactiveWaf = behaviorsOf(all.filter((r) => r.active === false), 'set_waf', 'set_waf_ruleset')
           log(`${list.length} active rules · ${wafRules.length} apply a WAF · ${behaviorsOf(list, 'set_rate_limit').length} rate limit`)
+          if (fwActive !== false) findings.push(check(list.length === 0, 'FW-NORULES', fwRes, { detail: all.length ? `${all.length} rules, all inactive.` : 'No rules.' }))
           findings.push(check(wafRules.length === 0, 'WAF-NONE', fwRes))
           for (const { rule, behavior } of wafRules) {
             const mode = behavior.attributes?.mode || 'unknown'
@@ -950,6 +982,7 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
         (await step('Application rules', async (log) => {
           const app = await getOptional(`/v4/workspace/applications/${appId}`)
           const appRes = { type: 'application', id: appId, name: app?.name || `Application #${appId}` }
+          if (app?.debug === true) debugOn.push(`Application "${appRes.name}"`)
           const list = activeRules((await getAllOptional(`/v4/workspace/applications/${appId}/request_rules`)) || [])
           const redirects = behaviorsOf(list, 'redirect_http_to_https').length > 0
           log(`${appRes.name}: ${list.length} active request rules · redirect to HTTPS ${redirects ? 'present' : 'absent'}`)
@@ -997,6 +1030,8 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
         })
       }
     }
+
+    findings.push(check(debugOn.length > 0, 'GOV-DEBUG', wlRes, { detail: debugOn.length ? `Debug on: ${debugOn.join(', ')}.` : '' }))
 
     if (domains.length) {
       await step('Domains: DNS, certificate and headers', async (log) => {

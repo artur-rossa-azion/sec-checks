@@ -1,8 +1,8 @@
 import { SEVERITIES, contractNotice } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, scoreTag, formatDate, contractNote } from './ui.js'
-import { scoreGauge, severityBar, stackedRows, trendChart, SCORE_NOTE } from './charts.js'
-import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable } from './views.js'
+import { scoreGauge, severityBar, stackedRows, trendChart, radarChart, badge, scoreBand, SCORE_NOTE } from './charts.js'
+import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable, pillarScores } from './views.js'
 
 const NOT_AUTOMATED = [
   ['Access Control', 'Admin services restricted to authorized networks and identities, MFA and least-privilege tokens.'],
@@ -89,7 +89,7 @@ function targetSection(entry) {
 }
 
 /** Builds the report for the given saved targets. */
-export function buildReport({ entries }) {
+export function buildReport({ entries, account = null }) {
   const scanned = entries.filter((e) => e.scans?.length)
   const scores = scanned.map((e) => latest(e).summary.score)
   const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
@@ -105,7 +105,9 @@ export function buildReport({ entries }) {
     }
   }
   const targets = Object.fromEntries(scanned.map((e) => [e.id, e]))
-  const view = accountView({ targets })
+  const view = accountView({ targets, account })
+  const pillars = pillarScores({ targets, account })
+  const accountScan = account?.scans?.[account.scans.length - 1] || null
   const groups = riskGroups(view.open)
   const trend = scoreTrend(scanned)
   const domains = domainRows({ targets })
@@ -127,6 +129,13 @@ export function buildReport({ entries }) {
       el('div', {}, [el('h3', { text: 'Fix first' }), groups.length ? fixFirstList(groups) : el('p', { text: 'No open risks.' })]),
       el('div', {}, [el('h3', { text: 'Risks by control' }), groups.length ? stackedRows(controlRows(view.open)) : el('p', { text: 'Nothing open.' })]),
     ]),
+    el('h3', { text: 'Hardening by pillar' }),
+    el('div', { class: 'pillars' }, [
+      radarChart(pillars.map((p) => ({ label: p.label, value: p.value }))),
+      el('ul', { class: 'pillars__list' }, pillars.map((p) => el('li', {}, [el('span', { class: 'pillars__name', text: p.label }), p.value == null ? badge('n/a', 'none') : badge(String(p.value), scoreBand(p.value).tone), el('span', { class: 'azc-meta', text: p.value == null ? 'not evaluated' : `${p.open} open` })]))),
+    ]),
+    accountScan ? el('h3', { text: 'Account-wide controls' }) : null,
+    accountScan ? controlTiles(accountScan.findings) : null,
     trend.length > 1 ? el('h3', { text: 'Average hardening score over time' }) : null,
     trend.length > 1 ? trendChart(trend) : null,
     domains.length ? el('h3', { text: `Domains (${domains.length})` }) : null,

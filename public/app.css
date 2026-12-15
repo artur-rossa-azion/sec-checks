@@ -801,3 +801,93 @@
 .cov__summary .cov__risk { color: var(--status-danger); }
 @media (max-width: 720px) { .cov__row { grid-template-columns: 1fr 56px; } .cov__bar, .cov__note { grid-column: 1 / -1; } }
 @media print { .part--waf, .part--firewallOnly, .part--noFirewall { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+
+/* ---------- Pillars, account, activity, traffic ---------- */
+
+.pillars { display: grid; grid-template-columns: minmax(240px, 360px) 1fr; gap: var(--space-5); align-items: center; }
+.pillars__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.pillars__list li { display: grid; grid-template-columns: 1fr 44px minmax(90px, auto); align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--surface-border); }
+.pillars__list li:last-child { border-bottom: 0; }
+.pillars__name { font-size: 14px; }
+.radar { display: block; max-width: 360px; margin: 0 auto; overflow: visible; }
+.radar__ring { fill: none; stroke: var(--surface-border); stroke-width: 1; }
+.radar__ring--good { stroke: color-mix(in srgb, var(--status-success) 45%, transparent); stroke-dasharray: 3 3; }
+.radar__ring--poor { stroke: color-mix(in srgb, var(--status-danger) 45%, transparent); stroke-dasharray: 3 3; }
+.radar__axis { stroke: var(--surface-border); }
+.radar__area { fill: var(--brand-orange-soft); stroke: var(--brand-orange); stroke-width: 2; stroke-linejoin: round; }
+.radar__dot--good { fill: var(--status-success); }
+.radar__dot--fair { fill: var(--status-warning); }
+.radar__dot--poor { fill: var(--status-danger); }
+.radar__label { font-size: 12px; fill: var(--text-secondary); }
+.radar__value { font-size: 12px; font-family: var(--font-mono); }
+.radar__value--good { fill: var(--status-success); }
+.radar__value--fair { fill: var(--status-warning); }
+.radar__value--poor { fill: var(--status-danger); }
+.radar__value--none { fill: var(--text-muted); }
+
+.activity { display: flex; flex-direction: column; gap: var(--space-5); }
+.headline { margin: 0; font-size: 18px; line-height: 1.5; color: var(--text-secondary); }
+.headline strong { font-weight: 600; color: var(--text-primary); }
+.headline--risk strong { color: var(--status-danger); }
+.headline__link { font-size: 14px; margin-left: var(--space-2); }
+.tile__value--fair { color: var(--status-warning); }
+.tile--poor { border-color: color-mix(in srgb, var(--status-danger) 45%, transparent); }
+
+.out--blocked { background: var(--status-success); fill: var(--status-success); }
+.out--detected { background: var(--status-warning); fill: var(--status-warning); }
+.out--learning { background: var(--status-danger); fill: var(--status-danger); }
+.tr--ok { background: var(--status-success); fill: color-mix(in srgb, var(--status-success) 70%, transparent); }
+.tr--e4 { background: var(--status-warning); fill: var(--status-warning); }
+.tr--e5 { background: var(--status-danger); fill: var(--status-danger); }
+.cat--0 { stroke: var(--brand-orange); background: var(--brand-orange); }
+.cat--1 { stroke: var(--status-info); background: var(--status-info); }
+.cat--2 { stroke: var(--status-success); background: var(--status-success); }
+.cat--3 { stroke: var(--status-warning); background: var(--status-warning); }
+.cat--4 { stroke: var(--text-muted); background: var(--text-muted); }
+
+.days { display: block; }
+.days__grid { stroke: var(--surface-border); }
+.days__axis { font-size: 11px; fill: var(--text-muted); font-family: var(--font-mono); }
+
+.donut-row { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; }
+.donut__track { fill: none; stroke: var(--surface-hover); stroke-width: 16; }
+.donut__part { fill: none; stroke-width: 16; }
+.donut__center { font-family: var(--font-mono); font-size: 22px; fill: var(--text-primary); }
+.donut__caption { font-size: 11px; fill: var(--text-secondary); }
+
+.cov__row--compact { grid-template-columns: minmax(140px, 1.6fr) 64px minmax(140px, 3fr) minmax(110px, 1fr); padding: var(--space-2) 0; }
+
+.recon { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--space-4); }
+.recon__group { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); border: 1px solid var(--surface-border); border-radius: 6px; }
+.recon__title { margin: 0 0 var(--space-1); font-size: 14px; font-weight: 500; }
+.recon__row { display: grid; grid-template-columns: 1fr 60px auto; align-items: center; gap: var(--space-2); font-size: 13px; color: var(--text-secondary); }
+
+.hbars__row--wide { grid-template-columns: minmax(120px, 200px) 1fr 64px; }
+.hbars__plain { height: 100%; border-radius: 4px; }
+.hbars__plain:not([class*='out--']) { background: var(--brand-orange); }
+.hbars__row--wide .hbars__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 720px) { .pillars { grid-template-columns: 1fr; } }
+@media print {
+  .out--blocked, .out--detected, .out--learning, .tr--ok, .tr--e4, .tr--e5, .radar__area, .radar__dot--good, .radar__dot--fair, .radar__dot--poor, .donut__part { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+
+.legend--column { flex-direction: column; gap: var(--space-2); }
+.headline--risk-text { color: var(--status-danger) !important; }
+
+/* Where a risk is: one row per resource. */
+.where td { vertical-align: top; white-space: normal; }
+.where__resource { display: flex; flex-direction: column; gap: 2px; min-width: 200px; }
+.where__type { font-size: 11px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--text-muted); }
+.where__name { font-size: 14px; color: var(--text-primary); }
+.where__what { font-size: 13px; color: var(--text-secondary); max-width: 520px; }
+.where__chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.chip--small { padding: 2px 10px; font-size: 12px; }
+.chip--static { padding: 2px 10px; font-size: 12px; cursor: default; }
+.where__more > summary { margin-top: var(--space-2); cursor: pointer; font-size: 13px; color: var(--text-link); }
+.risk__where > summary { list-style: none; cursor: pointer; font-size: 14px; color: var(--text-link); }
+.risk__where > summary::before { content: '▸ '; }
+.risk__where[open] > summary::before { content: '▾ '; }
+.risk__where > .azc-table-wrap { margin-top: var(--space-3); }
+
+.where__shared { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-3); }

@@ -1,4 +1,4 @@
-import { getAll, getOptional, getPage } from './api.js'
+import { getAll, getOptional, getPage, surface } from './api.js'
 import { createScanner, SEVERITIES, workloadDomains, looksStatic, contractNotice } from './checks.js'
 import * as store from './store.js'
 import { buildReport } from './report.js'
@@ -8,6 +8,9 @@ import { renderOverview, renderRisks, renderDomains, accountView, domainRows, co
 import { severityBar } from './charts.js'
 import { loadAccounting, loadCoverage } from './consumption.js'
 import { renderConsumption } from './consumption-view.js'
+import { scanAccount } from './account-checks.js'
+import { loadActivity, loadTraffic } from './activity.js'
+import { renderActivity, renderTraffic } from './activity-view.js'
 
 const SCAN_CONCURRENCY = 2
 
@@ -30,6 +33,8 @@ const INSIGHT_TABS = [
   { id: 'overview', label: 'Overview' },
   { id: 'risks', label: 'Risks' },
   { id: 'domains', label: 'Domains' },
+  { id: 'activity', label: 'Activity' },
+  { id: 'traffic', label: 'Traffic' },
 ]
 const LEGACY = { overview: 'insights', risks: 'insights/risks', domains: 'insights/domains', workloads: '' }
 const HEADINGS = {
@@ -90,6 +95,47 @@ const state = {
   account: null,
   riskFilter: {},
   consumption: { accounting: null, coverage: null, error: null, loading: false, metric: null },
+  activity: { data: null, loading: false, error: null },
+  traffic: { data: null, loading: false, error: null },
+  accountRunning: false,
+  surface: { data: null, loading: false, error: null },
+}
+
+/** Loads one of the event or metric views into state[key]; a newer sign-in or account switch discards the answer. */
+async function loadInto(key, loader) {
+  const token = loadToken
+  state[key] = { ...state[key], loading: true, error: null }
+  render()
+  try {
+    const data = await loader()
+    if (token !== loadToken) return
+    state[key] = { data, loading: false, error: null }
+  } catch (error) {
+    if (token !== loadToken) return
+    state[key] = { ...state[key], loading: false, error }
+  }
+  render()
+}
+
+/** Account-wide checks: Data Stream, DNSSEC and unused resources, saved apart from the workloads. */
+async function checkAccount() {
+  if (state.accountRunning) return
+  const token = loadToken
+  state.accountRunning = true
+  render()
+  try {
+    const result = await scanAccount({ coverage: coverageForScan })
+    if (token !== loadToken) return
+    store.saveAccountScan({ at: new Date().toISOString(), ...result })
+    toast('Account-wide checks done.', 'success')
+  } catch (error) {
+    if (token === loadToken) toast(`Account-wide checks failed: ${error.message}`, 'danger')
+  } finally {
+    if (token === loadToken) {
+      state.accountRunning = false
+      render()
+    }
+  }
 }
 
 /**
@@ -396,8 +442,14 @@ function render() {
   if (page === 'insights') {
     let view
     if (sub === 'risks') view = renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })
-    else if (sub === 'domains') view = renderDomains(saved, { onOpenWorkload: openDrawer })
-    else view = renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })
+    else if (sub === 'domains') view = renderDomains(saved, { onOpenWorkload: openDrawer, surface: state.surface, onSurface: () => loadInto('surface', surface), externalOff: !state.settings.external })
+    else if (sub === 'activity') {
+      if (!state.activity.data && !state.activity.loading && !state.activity.error) queueMicrotask(() => loadInto('activity', loadActivity))
+      view = renderActivity(state.activity, { onLoad: () => loadInto('activity', loadActivity), onRisks: openRisks })
+    } else if (sub === 'traffic') {
+      if (!state.traffic.data && !state.traffic.loading && !state.traffic.error) queueMicrotask(() => loadInto('traffic', loadTraffic))
+      view = renderTraffic(state.traffic, { onLoad: () => loadInto('traffic', loadTraffic) })
+    } else view = renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, onCheckAccount: checkAccount, accountRunning: state.accountRunning, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })
     content.replaceChildren(renderInsightTabs(saved, sub), sub === 'overview' ? renderRunPanel() || '' : '', view)
   } else if (page === 'consumption') content.replaceChildren(renderConsumptionPage())
   else content.replaceChildren(renderMetrics(saved), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
@@ -495,7 +547,10 @@ async function scanAll() {
     state.listing = false
     renderActions()
   }
-  if (all?.length) await scan(all.map((w) => w.id))
+  if (all?.length) {
+    await scan(all.map((w) => w.id))
+    await checkAccount()
+  }
 }
 
 async function scan(ids) {
@@ -703,7 +758,7 @@ function renderReportView() {
   closeDrawer()
   content.replaceChildren(
     entries.length
-      ? buildReport({ entries })
+      ? buildReport({ entries, account: store.accountHistory() })
       : el('div', { class: 'azc-card azc-empty' }, [el('span', { text: 'No scanned workload in this selection. Scan at least one workload to build the report.' })]),
   )
 }
@@ -804,6 +859,10 @@ async function load(session) {
   store.useAccount(session.user, account)
   state.known = new Map()
   state.consumption = { accounting: null, coverage: null, error: null, loading: false, metric: null }
+  state.activity = { data: null, loading: false, error: null }
+  state.traffic = { data: null, loading: false, error: null }
+  state.accountRunning = false
+  state.surface = { data: null, loading: false, error: null }
   state.selected.clear()
   state.list = { ...EMPTY_LIST }
   state.total = null

@@ -1,7 +1,7 @@
-import { CHECKS, ACTIONS, WEIGHTS, SEVERITIES, contractNotice } from './checks.js'
+import { CHECKS, ACTIONS, WEIGHTS, SEVERITIES, contractNotice, summarize } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, formatDate, contractNote } from './ui.js'
-import { scoreGauge, scoreBand, severityBar, stackedRows, trendChart, badge, SEVERITY_ORDER, SCORE_NOTE } from './charts.js'
+import { scoreGauge, scoreBand, severityBar, stackedRows, trendChart, badge, radarChart, donut, SEVERITY_ORDER, SCORE_NOTE } from './charts.js'
 
 const latest = (entry) => entry?.scans?.[entry.scans.length - 1] ?? null
 const previous = (entry) => entry?.scans?.[entry.scans.length - 2] ?? null
@@ -11,14 +11,41 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 /** Scanned workloads and their open risks, with the workload attached to each finding. */
 export function accountView(saved) {
   const entries = Object.values(saved.targets).filter((e) => latest(e))
+  const account = latest(saved.account)
   const open = entries.flatMap((e) => latest(e).findings.filter((f) => f.status === 'fail').map((f) => ({ ...f, workload: { id: e.id, name: e.name } })))
+  // Account-wide findings (Data Stream, DNSSEC, unused resources) join the list without a workload.
+  if (account) open.push(...account.findings.filter((f) => f.status === 'fail').map((f) => ({ ...f, workload: { id: 'account', name: 'Account-wide' } })))
   const scores = entries.map((e) => latest(e).summary.score)
   const score = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
   const counts = emptyCounts()
   for (const f of open) counts[f.severity]++
   let resolved = 0
   for (const e of entries) if (previous(e)) resolved += diffScans(previous(e), latest(e)).resolved.length
-  return { entries, open, score, counts, resolved }
+  return { entries, open, score, counts, resolved, account }
+}
+
+/**
+ * Pillars of the SA "Security Assessment": each groups controls and gets the same weighted score as a workload,
+ * computed over every scanned workload and the account-wide checks. value null when nothing in it was evaluated.
+ */
+export const PILLARS = [
+  { id: 'protection', label: 'App protection', controls: ['WAF', 'Firewall', 'Bot Manager'] },
+  { id: 'encryption', label: 'Encryption', controls: ['TLS'] },
+  { id: 'web', label: 'Web exposure', controls: ['Security headers'] },
+  { id: 'origin', label: 'Origin', controls: ['Origin Shield'] },
+  { id: 'monitoring', label: 'Monitoring', controls: ['Monitoring'] },
+  { id: 'surface', label: 'DNS and surface', controls: ['DNS', 'Attack surface'] },
+  { id: 'governance', label: 'Governance', controls: ['Governance'] },
+]
+
+export function pillarScores(saved) {
+  const findings = [...Object.values(saved.targets).flatMap((e) => latest(e)?.findings || []), ...(latest(saved.account)?.findings || [])]
+  return PILLARS.map((p) => {
+    const subset = findings.filter((f) => p.controls.includes(f.control))
+    const evaluated = subset.some((f) => f.status === 'pass' || f.status === 'fail')
+    const s = summarize(subset)
+    return { ...p, value: evaluated ? s.score : null, open: subset.filter((f) => f.status === 'fail').length }
+  })
 }
 
 /** Open risks grouped by check, ranked by severity weight times affected workloads: what fixes most, first. */
@@ -28,11 +55,12 @@ export function riskGroups(open) {
     const g = groups.get(f.id) || { id: f.id, severity: f.severity, control: f.control, items: [], workloads: new Set() }
     if (SEVERITIES.indexOf(f.severity) < SEVERITIES.indexOf(g.severity)) g.severity = f.severity
     g.items.push(f)
-    g.workloads.add(f.workload.id)
+    if (f.workload.id === 'account') g.accountWide = true
+    else g.workloads.add(f.workload.id)
     groups.set(f.id, g)
   }
   return [...groups.values()]
-    .map((g) => ({ ...g, title: ACTIONS[g.id] || CHECKS[g.id]?.title || g.id, recommendation: sharedRecommendation(g), notice: contractNotice(g.id), impact: (WEIGHTS[g.severity] || 0) * g.workloads.size }))
+    .map((g) => ({ ...g, title: ACTIONS[g.id] || CHECKS[g.id]?.title || g.id, recommendation: sharedRecommendation(g), notice: contractNotice(g.id), impact: (WEIGHTS[g.severity] || 0) * Math.max(1, g.workloads.size) }))
     .sort((a, b) => b.impact - a.impact || SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || b.items.length - a.items.length)
 }
 
@@ -71,7 +99,7 @@ function firstSentence(text) {
 
 // ---------- Overview ----------
 
-export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisks, busy, externalOff = false, onExternal = null }) {
+export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisks, busy, externalOff = false, onExternal = null, onCheckAccount = null, accountRunning = false }) {
   const view = accountView(saved)
   if (!view.entries.length) {
     return el('div', { class: 'overview' }, [
@@ -156,7 +184,29 @@ export function renderOverview(saved, { total, onScanAll, onOpenWorkload, onRisk
     ),
   )
 
-  return el('div', { class: 'overview' }, [hero, notice, el('div', { class: 'panels' }, [fixFirst, controls, evolution, atRisk])])
+  const pillars = pillarScores(saved)
+  const pillarPanel = card('Hardening by pillar', [
+    el('div', { class: 'pillars' }, [
+      radarChart(pillars.map((p) => ({ label: p.label, value: p.value }))),
+      el('ul', { class: 'pillars__list' }, [...pillars].sort((a, b) => (a.value ?? 101) - (b.value ?? 101)).map((p) => el('li', {}, [
+        el('span', { class: 'pillars__name', text: p.label }),
+        p.value == null ? badge('n/a', 'none', 'Nothing in this pillar was evaluated yet') : badge(String(p.value), scoreBand(p.value).tone),
+        el('span', { class: 'azc-meta', text: p.value == null ? 'not evaluated' : p.open ? plural(p.open, 'open risk') : 'no open risk' }),
+      ]))),
+    ]),
+    el('p', { class: 'score-note', text: 'Same weighted score as the workloads, per group of controls, over every scanned workload and the account-wide checks. Controls applied, not how well they block.' }),
+  ])
+
+  const acc = view.account
+  const accountPanel = card(
+    'Account-wide controls',
+    acc
+      ? [controlTiles(acc.findings), el('p', { class: 'azc-meta', text: `Data Stream, DNSSEC and unused resources · checked ${formatDate(acc.at)}` })]
+      : el('p', { class: 'azc-description', text: 'Data Stream to a SIEM, DNSSEC on the Edge DNS zones, and resources no workload uses: checked once for the whole account.' }),
+    { action: onCheckAccount ? el('button', { class: 'azc-btn azc-btn--outlined azc-btn--small', type: 'button', text: accountRunning ? 'Checking…' : acc ? 'Check again' : 'Check the account', onClick: onCheckAccount, disabled: accountRunning }) : null },
+  )
+
+  return el('div', { class: 'overview' }, [hero, notice, el('div', { class: 'panels' }, [pillarPanel, accountPanel]), el('div', { class: 'panels' }, [fixFirst, controls, evolution, atRisk])])
 }
 
 function kpi(label, value, tone) {
@@ -194,35 +244,94 @@ export function renderRisks(saved, filter, { onFilter, onOpenWorkload }) {
 
   const list = groups.length
     ? groups.map((g) => {
-        const byWorkload = new Map()
-        for (const f of g.items) byWorkload.set(f.workload.id, [...(byWorkload.get(f.workload.id) || []), f])
         return el('section', { class: `azc-card risk sev-edge--${g.severity}` }, [
           el('div', { class: 'risk__head' }, [
             severityTag(g.severity),
             el('span', { class: 'azc-tag', text: g.control }),
             el('h3', { class: 'risk__title', text: g.title }),
-            el('span', { class: 'risk__count', text: `${plural(g.workloads.size, 'workload')} · ${plural(g.items.length, 'finding')}` }),
+            el('span', { class: 'risk__count', text: `${g.workloads.size ? plural(g.workloads.size, 'workload') : 'Account-wide'} · ${plural(g.items.length, 'finding')}` }),
           ]),
           el('p', { class: 'risk__text', text: g.recommendation }),
           contractNote(g.notice),
-          el('details', { class: 'risk__where', open: groups.length === 1 || null }, [
-            el('summary', { text: `Where (${g.workloads.size})` }),
-            el(
-              'ul',
-              {},
-              [...byWorkload.entries()].map(([id, items]) =>
-                el('li', {}, [
-                  el('button', { type: 'button', class: 'link-btn', text: items[0].workload.name, onClick: () => onOpenWorkload(id) }),
-                  el('ul', { class: 'risk__items' }, items.map((f) => el('li', {}, [el('span', { class: 'azc-meta', text: `${f.resource.type.replace(/_/g, ' ')} · ${f.resource.name}` }), f.detail ? el('span', { class: 'risk__detail', text: f.detail }) : null]))),
-                ]),
-              ),
-            ),
-          ]),
+          whereList(g, { onOpenWorkload, open: groups.length === 1 }),
         ])
       })
     : [el('div', { class: 'azc-card azc-empty' }, el('span', { text: 'No open risk matches these filters.' }))]
 
   return el('div', { class: 'risks' }, [bar, el('p', { class: 'azc-meta', text: `${plural(groups.length, 'risk type')} · ${plural(visible.length, 'finding')} in ${plural(view.entries.length, 'scanned workload')}` }), ...list])
+}
+
+// ---------- Where a risk is ----------
+
+const TYPE_LABEL = {
+  firewall_rule: 'Firewall rule',
+  firewall: 'Firewall',
+  waf: 'WAF',
+  workload: 'Workload',
+  connector: 'Connector',
+  origin: 'Origin',
+  certificate: 'Certificate',
+  domain: 'Domain',
+  function_instance: 'Function instance',
+  application: 'Application',
+  dns_zone: 'DNS zone',
+  account: 'Account',
+  step: 'Scan step',
+}
+
+/**
+ * The finding detail without what the row already shows: the quoted resource name, a leading "Rule", the trailing
+ * period, and "in logging mode" style wording made short. "Rule "X" applies WAF #1 in logging mode." -> "WAF #1 in Logging".
+ */
+export function shortDetail(f) {
+  let t = String(f.detail || '').trim()
+  const name = f.resource?.name
+  if (name) t = t.split(`"${name}"`).join('').split(name).join('')
+  t = t
+    .replace(/^\s*(Rule|Exception|Instance)\s+/i, '')
+    .replace(/^\s*applies\s+/i, '')
+    .replace(/\bin (logging|learning|counting) mode\b/i, (_, m) => `in ${m[0].toUpperCase()}${m.slice(1)}`)
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s:·,-]+|[\s.]+$/g, '')
+  return t ? t[0].toUpperCase() + t.slice(1) : ''
+}
+
+/**
+ * Each affected resource once, with the workloads it affects as chips. Workloads that share a Firewall share its rules,
+ * so grouping by workload repeated every rule; this lists the rule once and names both workloads.
+ */
+function whereList(g, { onOpenWorkload, open }) {
+  const byResource = new Map()
+  for (const f of g.items) {
+    const key = `${f.resource.type}:${f.resource.id}`
+    const e = byResource.get(key) || { f, workloads: new Map() }
+    e.workloads.set(f.workload.id, f.workload.name)
+    byResource.set(key, e)
+  }
+  const rows = [...byResource.values()]
+  const types = [...new Set(rows.map((r) => TYPE_LABEL[r.f.resource.type] || r.f.resource.type))]
+  const scope = g.workloads.size ? `${plural(g.workloads.size, 'workload')}${g.accountWide ? ' and the account' : ''}` : 'the account'
+  const label = `Where: ${plural(rows.length, types.length === 1 ? types[0].toLowerCase() : 'resource')} in ${scope}`
+  const SHOW = 8
+  const chip = (id, name) => (id === 'account' ? el('span', { class: 'chip chip--static', text: 'Account-wide' }) : el('button', { type: 'button', class: 'chip chip--small', text: name, onClick: () => onOpenWorkload(id) }))
+  // When every resource affects the same workloads, they are named once above the table instead of on every row.
+  const sets = rows.map((r) => [...r.workloads.keys()].sort().join('|'))
+  const shared = rows.length > 1 && sets.every((k) => k === sets[0])
+  const chips = (workloads) => el('div', { class: 'where__chips' }, [...workloads.entries()].slice(0, 3).map(([id, name]) => chip(id, name)).concat(workloads.size > 3 ? [el('span', { class: 'azc-meta', text: `+${workloads.size - 3}` })] : []))
+  const row = ({ f, workloads }) =>
+    el('tr', {}, [
+      el('td', { class: 'where__resource' }, [el('span', { class: 'where__type', text: TYPE_LABEL[f.resource.type] || f.resource.type }), el('span', { class: 'where__name', text: f.resource.name })]),
+      el('td', { class: 'where__what', text: shortDetail(f) || '—' }),
+      shared ? null : el('td', {}, chips(workloads)),
+    ])
+  const heads = shared ? ['Resource', 'What'] : ['Resource', 'What', 'Workloads']
+  const table = (list) => el('div', { class: 'azc-table-wrap' }, el('table', { class: 'azc-table where' }, [el('thead', {}, el('tr', {}, heads.map((h) => el('th', { text: h })))), el('tbody', {}, list.map(row))]))
+  return el('details', { class: 'risk__where', open: open || null }, [
+    el('summary', { text: label }),
+    shared ? el('div', { class: 'where__shared' }, [el('span', { class: 'azc-meta', text: 'Affects' }), chips(rows[0].workloads)]) : null,
+    table(rows.slice(0, SHOW)),
+    rows.length > SHOW ? el('details', { class: 'where__more' }, [el('summary', { text: `Show all ${rows.length}` }), table(rows.slice(SHOW))]) : null,
+  ])
 }
 
 // ---------- Shared pieces: controls, header strip ----------
@@ -335,7 +444,7 @@ export function fixFirstList(groups, { limit = 5, onSee = null } = {}) {
         el('p', { class: 'action__text', text: firstSentence(g.recommendation) }),
         g.notice ? el('p', { class: 'action__contract', text: 'Check your contract and reservation first: adds consumption.', title: g.notice }) : null,
         el('div', { class: 'action__meta' }, [
-          el('span', { class: 'azc-meta', text: `${plural(g.workloads.size, 'workload')} · ${g.control}` }),
+          el('span', { class: 'azc-meta', text: `${g.workloads.size ? plural(g.workloads.size, 'workload') : 'Account-wide'} · ${g.control}` }),
           onSee ? linkButton('See where', () => onSee(g), `See where to ${g.title.toLowerCase()}`) : null,
         ]),
       ]),
@@ -421,9 +530,10 @@ function rank(r) {
   return n
 }
 
-export function renderDomains(saved, { onOpenWorkload }) {
+export function renderDomains(saved, { onOpenWorkload, surface = null, onSurface = null, externalOff = false }) {
   const rows = domainRows(saved)
-  if (!rows.length) return emptyState('Scan workloads to check the certificate, headers and DNS of their domains.')
+  const surfacePanel = onSurface ? renderSurface(surface || {}, { onSurface, externalOff }) : null
+  if (!rows.length) return el('div', { class: 'domains-view' }, [emptyState('Scan workloads to check the certificate, headers and DNS of their domains.'), surfacePanel])
   const expiring = rows.filter((r) => r.cert?.status === 'fail').map((r) => r.cert.resource.id)
   const grades = { A: 0, B: 0, C: 0, D: 0 }
   for (const r of rows) {
@@ -444,7 +554,59 @@ export function renderDomains(saved, { onOpenWorkload }) {
 
   const table = domainTable(rows, { onOpenWorkload })
 
-  return el('div', { class: 'domains-view' }, [summary, table, el('p', { class: 'azc-meta', text: 'Hover a badge for details. Headers: A to D on six headers; APIs are graded on HSTS and nosniff, redirects on HSTS.' })])
+  return el('div', { class: 'domains-view' }, [summary, table, el('p', { class: 'azc-meta', text: 'Hover a badge for details. Headers: A to D on six headers; APIs are graded on HSTS and nosniff, redirects on HSTS.' }), surfacePanel])
+}
+
+const SURFACE_STATES = [
+  { key: 'other', label: 'Answer outside Azion', cls: 'out--learning', tone: 'poor' },
+  { key: 'a', label: 'A record, not confirmed', cls: 'out--detected', tone: 'fair' },
+  { key: 'azion', label: 'Point to Azion', cls: 'out--blocked', tone: 'good' },
+  { key: 'gone', label: 'No DNS record', cls: 'cat--4', tone: 'none' },
+]
+const surfaceState = (dns) => (dns?.state === 'other' || dns?.state === 'private' ? 'other' : dns?.state === 'a' ? 'a' : dns?.state === 'azion' ? 'azion' : 'gone')
+
+/**
+ * Subdomains of the account domains found in public Certificate Transparency logs that no workload serves. Those that
+ * answer outside Azion are what automated reconnaissance finds first, and they skip the Firewall and the WAF.
+ */
+function renderSurface(state, { onSurface, externalOff }) {
+  const head = el('div', { class: 'panel__head' }, [
+    el('h2', { class: 'panel__title', text: 'Subdomains in public certificates' }),
+    externalOff ? null : el('button', { class: 'azc-btn azc-btn--outlined azc-btn--small', type: 'button', text: state.loading ? 'Searching…' : state.data ? 'Search again' : 'Search', onClick: onSurface, disabled: state.loading }),
+  ])
+  const intro = el('p', { class: 'score-note', text: 'Every TLS certificate is published in Certificate Transparency logs, and reconnaissance tools read them first. Names there that no workload serves and that answer outside Azion skip the Firewall and the WAF. Sends the registrable domains to crt.sh and the names to dns.google.' })
+  if (externalOff) return el('section', { class: 'azc-card panel' }, [head, intro, el('p', { class: 'azc-description', text: 'Turn on External checks in Security Checks to search.' })])
+  if (state.error) return el('section', { class: 'azc-card panel' }, [head, intro, el('p', { class: 'azc-description', text: `Search failed: ${state.error.message}` })])
+  if (!state.data) return el('section', { class: 'azc-card panel' }, [head, intro, state.loading ? el('div', { class: 'azc-row' }, [el('span', { class: 'azc-spinner', 'aria-hidden': 'true' }), el('span', { class: 'azc-meta', text: 'Reading crt.sh and resolving names… up to a minute.' })]) : null])
+
+  const d = state.data
+  const list = d.discovered.map((x) => ({ ...x, state: surfaceState(x.dns) }))
+  const count = (k) => list.filter((x) => x.state === k).length
+  const parts = SURFACE_STATES.map((s) => ({ label: s.label, value: count(s.key), cls: s.cls }))
+  const ordered = [...list].sort((a, b) => SURFACE_STATES.findIndex((s) => s.key === a.state) - SURFACE_STATES.findIndex((s) => s.key === b.state) || a.host.localeCompare(b.host))
+  const failed = d.apexes.filter((a) => a.error)
+  const summary = el('p', { class: 'headline' }, [
+    `${d.apexes.map((a) => a.apex).join(', ')}: `,
+    el('strong', { class: count('other') ? 'headline--risk-text' : '', text: `${count('other')} of ${list.length} names outside the workloads answer outside Azion` }),
+    d.skipped ? ` (first ${list.length} of ${list.length + d.skipped} checked)` : '',
+    '.',
+  ])
+  return el('section', { class: 'azc-card panel' }, [
+    head,
+    intro,
+    summary,
+    el('div', { class: 'donut-row' }, [donut(parts, { center: String(list.length), caption: 'names' }), el('div', { class: 'legend legend--column' }, SURFACE_STATES.map((s) => el('span', { class: 'legend__item' }, [el('span', { class: `dot ${s.cls}` }), el('span', { class: 'legend__count', text: String(count(s.key)) }), el('span', { class: 'legend__label', text: s.label })])))]),
+    list.length
+      ? el('div', { class: 'azc-table-wrap' }, el('table', { class: 'azc-table' }, [
+          el('thead', {}, el('tr', {}, ['Subdomain', 'DNS', 'Answers from'].map((h) => el('th', { text: h })))),
+          el('tbody', {}, ordered.slice(0, 40).map((x) => {
+            const st = SURFACE_STATES.find((s) => s.key === x.state)
+            return el('tr', {}, [el('td', { class: 'azc-mono', text: x.host }), el('td', {}, badge(st.label, st.tone)), el('td', { class: 'azc-meta', text: x.dns?.target || '—' })])
+          })),
+        ]))
+      : el('p', { class: 'azc-description', text: 'Every name in the certificates is served by a workload.' }),
+    failed.length ? el('p', { class: 'azc-meta', text: `Not searched: ${failed.map((a) => `${a.apex} (${a.error})`).join(', ')}.` }) : null,
+  ])
 }
 
 function tile(label, value, note, tone) {

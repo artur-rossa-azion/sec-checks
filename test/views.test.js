@@ -71,3 +71,11 @@ test('a group mixing static and dynamic workloads shows the standard recommendat
   assert.match(riskGroups(open)[0].recommendation, /Attach a Firewall to the workload deployment with WAF in Blocking/)
   assert.equal(riskGroups([open[0]])[0].recommendation, 'static only text')
 })
+
+test('shortDetail drops what the row already shows', async () => {
+  const { shortDetail } = await import('../public/views.js')
+  const f = { detail: 'Rule "Trinity WAF learning abertura-dev.ctbz.com.br" applies WAF #50890 in logging mode.', resource: { name: 'Trinity WAF learning abertura-dev.ctbz.com.br' } }
+  assert.equal(shortDetail(f), 'WAF #50890 in Logging')
+  assert.equal(shortDetail({ detail: 'Valid until 2021-10-24 (-1878 days).', resource: { name: 'cert' } }), 'Valid until 2021-10-24 (-1878 days)')
+  assert.equal(shortDetail({ detail: '', resource: { name: 'x' } }), '')
+})

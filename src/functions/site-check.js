@@ -59,7 +59,7 @@ export function dnsState(body) {
   return { state: 'a', target }
 }
 
-async function resolve(host) {
+export async function resolve(host) {
   const t = withTimeout(DNS_TIMEOUT_MS)
   try {
     const res = await fetch(`${DOH}?name=${encodeURIComponent(host)}&type=A`, { headers: { accept: 'application/dns-json' }, signal: t.signal })

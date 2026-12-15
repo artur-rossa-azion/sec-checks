@@ -17,6 +17,9 @@ public/
   views.js                       Overview, Risks and Domains tabs, control tiles, header strip
   charts.js                      score gauge, severity bar, stacked rows, trend chart, badges (SVG, kit tokens)
   consumption.js                 accounting and consumption GraphQL queries, consolidation, coverage, CSV
+  account-checks.js              account-wide checks: Data Stream, DNSSEC, unused resources
+  activity.js                    threat activity (Real-Time Events) and traffic health (Real-Time Metrics)
+  activity-view.js               Insights > Activity and Traffic
   consumption-view.js            Consumption tab: tiles, monthly bars with projection, coverage, product table
   api.js                         Azion API v4 and v3 calls through the Function, pagination
   checks.js                      check catalog and scanner
@@ -32,6 +35,7 @@ src/functions/
   main.js                        routes
   probe.js                       origin reachability probe
   site-check.js                  DNS, certificate and security headers of the workload domains
+  surface.js                     subdomains in public certificates (crt.sh) that no workload serves
   switch-account.js              switch account through the Console session
   community-auth.js              kit session handler, never edit
 ```
@@ -43,9 +47,11 @@ src/functions/
 | Page | Hash | Shows |
 |---|---|---|
 | Security Checks | (none) | Metrics, the workload list with score, trend and open risks per severity, selection and scans. The drawer adds control tiles (worst finding per control) and domain cards |
-| Insights › Overview | `#insights` | Hardening score gauge (controls applied, not effectiveness), open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, score over time with good and at-risk bands, workloads with the lowest score |
+| Insights › Overview | `#insights` | Hardening score gauge (controls applied, not effectiveness), hardening by pillar (radar: App protection, Encryption, Web exposure, Origin, Monitoring, DNS and surface, Governance), account-wide controls, open risks by severity (click a severity to filter Risks), "Fix first" (risk types ranked by severity weight times affected workloads), risks by control, score over time with good and at-risk bands, workloads with the lowest score |
 | Insights › Risks | `#insights/risks` | Open risks grouped by check, filtered by severity, control or check, with the recommendation once and the affected workloads and resources |
-| Insights › Domains | `#insights/domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS |
+| Insights › Activity | `#insights/activity` | Last 7 days of Real-Time Events: attacks blocked by the WAF, passed because the WAF is in Learning, and detected under the threshold, per day and per attack family; hosts where attacks passed; reconnaissance signatures (sensitive files, admin panels, API discovery, traversal, scanner tools) with how many were answered with success; the most active scanning addresses (24 h); Bot Manager categories when the account has it. Observed activity, not effectiveness |
+| Insights › Traffic | `#insights/traffic` | Last 7 days of Real-Time Metrics: requests per day by status class, share served from cache, 4xx and 5xx per host |
+| Insights › Domains | `#insights/domains` | Every scanned domain, worst first, with the certificate (days left), HTTPS, header grade and a strip of the six headers, and DNS. Below, subdomains of the account domains found in public certificates that no workload serves, and where they answer |
 | Consumption | `#consumption` | Year-to-date usage by product and month (accounting API), tiles with the month so far, its projection and the previous month, monthly bars per metric, protection coverage per workload over the last 30 days (one bar per workload split into requests inspected by the WAF, through the Firewall without WAF, and without the Firewall; gaps under 0.5% are treated as metric rounding; filters for traffic without the Firewall and WAF on less than half) and the full table with CSV download. Prices, reservation and overage are not shown |
 | Report | `#report` | Printable report with the same charts, the domain table and one section per workload |
 
@@ -87,6 +93,9 @@ Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `-
 | `HDR-LEAK` | low | `X-Powered-By`, or a `Server` header with a version (Azion's own Server header is ignored) | site check |
 | `FW-TRAFFIC` | critical | Under 95% of the last 30 days of requests ran with an active Firewall (workloads with 1,000+ requests; a workload without a Firewall is reported by `FW-MISSING` with its traffic) | consumption API |
 | `WAF-COVERAGE` | high when no request reached the WAF, medium under 50% | Share of the last 30 days of requests the WAF inspected (static files left out on purpose count as not inspected; not evaluated when no rule applies a WAF) | consumption API |
+| `FW-NORULES` | high | An active Firewall has no active rule | firewall rules |
+| `FW-DDOS` | medium | DDoS Protection module disabled on the Firewall | v4 firewall |
+| `GOV-DEBUG` | low | Debug on in the Application or the Firewall | v4 application, firewall |
 | `DNS-AZION` | high, low when the name does not resolve | The domain resolves to another destination or a private address instead of Azion. Only A records is inconclusive, because an Edge DNS ANAME answers the same way | site check, dns.google |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
 
@@ -95,6 +104,36 @@ Hardening score: it measures which protections are applied and how they are conf
 ## Static content
 
 A workload that serves only static files has no user input for a WAF, rate limit or Bot Manager to protect, so the app never recommends them there. When a workload is marked as static content only, every WAF check (`WAF-MODULE`, `WAF-NONE`, `WAF-MODE`, `WAF-SCOPE`, `WAF-OFF`, `WAF-SENS`, `WAF-EXC-COUNT`, `WAF-EXC-BROAD`), `FW-RATE`, `BOT-NONE` and `BOT-MODE` become not applicable, `FW-NETLIST` rises to medium, and `FW-MISSING` recommends a Firewall with Deny or Drop rules by Network List only. The mark is guessed from the workload name and domains (`static`, `assets`, `cdn`, `img`, `media`, `files`, `fonts`, `downloads` and their Portuguese forms) and the user overrides it in the drawer.
+
+## Account-wide checks
+
+Run once per account, from "Check the account" in Insights › Overview and after every "Scan all", saved apart from the workloads (`account` in the storage key) and shown in Overview, Risks ("Account-wide"), the pillars and the report.
+
+| Id | Severity | Risk | Source |
+|---|---|---|---|
+| `OBS-STREAM` | medium | No active Data Stream reads the Workloads source | Data Stream (inputs only; outputs hold destination credentials and are never read into a finding) |
+| `OBS-WAF-EVENTS` | low | No active Data Stream reads the WAF source | Data Stream |
+| `DNS-DNSSEC` | low | Edge DNS zone without DNSSEC | Edge DNS |
+| `GOV-FN-UNUSED` | low | Functions with no instance (`reference_count` 0) | Functions |
+| `GOV-ORPHAN` | low | Firewalls and Applications no workload deployment uses | deployments |
+| `GOV-NETLIST-UNUSED` | low | Network Lists no rule of a Firewall in use reads | firewall rules |
+| `GOV-WAF-UNUSED` | low | WAF rule sets no rule of a Firewall in use applies | firewall rules |
+| `GOV-CERT-UNUSED` | low | Certificates no workload uses | workloads |
+| `GOV-IDLE` | low | Active workloads without requests in 30 days | consumption API |
+
+Unused configuration is skipped above 250 workloads and Firewalls, to keep the scan short.
+
+## Pillars
+
+The Overview groups controls into the pillars of the SA "Security Assessment" (App protection: WAF, Firewall, Bot Manager; Encryption: TLS; Web exposure: security headers; Origin: Origin Shield; Monitoring; DNS and surface; Governance) and shows the same weighted score per pillar over every scanned workload and the account-wide checks. A pillar with nothing evaluated shows n/a.
+
+## Activity and traffic
+
+`public/activity.js` reads `workloadEvents` and `workloadMetrics`, and falls back to `httpEvents` and `httpMetrics` on accounts with the older schema. WAF outcomes come from the event fields: `wafBlock` 1 and `wafLearning` 0 is blocked, `wafBlock` 1 and `wafLearning` 1 passed because the WAF is in Learning, `wafBlock` 0 with an attack family was detected under the threshold. Reconnaissance signatures are counted twice, every probe and probes answered with 2xx or 3xx; a success can be a real exposure or a site that answers 200 for any path, as the page says. Queries are split and run in parallel to stay under the API time limit.
+
+## Attack surface
+
+`POST /api/surface` takes no input. The Function lists the workloads with the caller's credentials, takes up to 5 registrable domains (second-level suffixes such as `com.br` handled), reads their names from crt.sh, and resolves through dns.google up to 60 names that no workload serves. It runs only with External checks on, since it sends the domains to crt.sh and dns.google.
 
 ## Consumption
 

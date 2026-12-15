@@ -81,6 +81,20 @@ export function setStaticChoice(id, value) {
   write(accountKey, data)
 }
 
+/** Account-wide scans (Data Stream, DNSSEC, unused resources), kept apart from the workload targets. */
+export function accountHistory() {
+  return loadAll().account || null
+}
+
+export function saveAccountScan(scan) {
+  const data = loadAll()
+  const entry = data.account || { id: 'account', name: 'Account', scans: [] }
+  entry.scans = [...entry.scans, scan].slice(-MAX_SCANS)
+  data.account = entry
+  write(accountKey, data)
+  return entry
+}
+
 export function clearAll() {
   try {
     localStorage.removeItem(accountKey)

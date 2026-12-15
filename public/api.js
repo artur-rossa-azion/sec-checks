@@ -121,3 +121,8 @@ export async function graphql(path, query, variables) {
   }
   return body?.data ?? {}
 }
+
+/** Subdomains of the account domains seen in public certificates that no workload serves. The Function picks the domains. */
+export function surface() {
+  return request('/api/surface', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })
+}
