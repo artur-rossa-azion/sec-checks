@@ -348,6 +348,12 @@
   border-bottom: 0;
 }
 
+/* Embedded (iframe): the host page shows the brand and the footer */
+.azc-embedded .azc-brand,
+.azc-embedded .azc-header__pipe {
+  display: none;
+}
+
 @media print {
   @page {
     margin: 16mm 14mm;

@@ -13,6 +13,15 @@ import { loadActivity, loadTraffic } from './activity.js'
 import { renderActivity, renderTraffic } from './activity-view.js'
 
 const SCAN_CONCURRENCY = 2
+// Opened inside another page, such as a portal that already shows the Azion brand and the community footer:
+// keep the header for the account menu (sign-in, switch account), drop the brand and the footer.
+let embedded = false
+try {
+  embedded = window.self !== window.top
+} catch {
+  embedded = true
+}
+if (embedded) document.documentElement.classList.add('azc-embedded')
 
 const content = document.getElementById('content')
 const actions = document.getElementById('actions')
@@ -899,7 +908,7 @@ AzionCommunity.init({
     { label: 'Report', onClick: () => openReport() },
     { label: 'Clear saved results', onClick: clearResults, danger: true },
   ],
-  footer: { repository: null },
+  footer: embedded ? false : { repository: null },
   onSession: (session) => {
     mountSwitchMenu()
     return session.authenticated ? load(session) : renderSignedOut()
