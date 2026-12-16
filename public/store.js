@@ -67,6 +67,34 @@ export function saveScan(workload, scan) {
   return entry
 }
 
+/** The user's choice for a workload: true (static only), false (dynamic) or null (not set, use the name guess). */
+export function staticChoice(id) {
+  const value = loadAll().static?.[id]
+  return typeof value === 'boolean' ? value : null
+}
+
+export function setStaticChoice(id, value) {
+  const data = loadAll()
+  data.static = { ...(data.static || {}) }
+  if (typeof value === 'boolean') data.static[id] = value
+  else delete data.static[id]
+  write(accountKey, data)
+}
+
+/** Account-wide scans (Data Stream, DNSSEC, unused resources), kept apart from the workload targets. */
+export function accountHistory() {
+  return loadAll().account || null
+}
+
+export function saveAccountScan(scan) {
+  const data = loadAll()
+  const entry = data.account || { id: 'account', name: 'Account', scans: [] }
+  entry.scans = [...entry.scans, scan].slice(-MAX_SCANS)
+  data.account = entry
+  write(accountKey, data)
+  return entry
+}
+
 export function clearAll() {
   try {
     localStorage.removeItem(accountKey)

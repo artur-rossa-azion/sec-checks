@@ -96,3 +96,35 @@ export function startProbe(body) {
 export function probeResult(id) {
   return request(`/api/probe/external?id=${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } })
 }
+
+/** Runs DNS, TLS and security header checks on the domains of one workload. The Function reads the domains itself. */
+export function siteCheck(body) {
+  return request('/api/site-check', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+/** POSTs a GraphQL query to an Azion API v4 path (accounting, consumption, metrics) as the signed-in user. */
+export async function graphql(path, query, variables) {
+  const route = ROUTES.find((r) => path.startsWith(r.prefix))
+  if (!route) throw new Error(`Unsupported API path: ${path}`)
+  const body = await request(route.base + path.slice(route.prefix.length), {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(variables ? { query, variables } : { query }),
+  })
+  // Any error fails the whole query, even with partial data: an alias that failed comes back null, and a null read as
+  // zero traffic would raise false risks (no Firewall traffic, idle workloads).
+  if (Array.isArray(body?.errors) && body.errors.length) {
+    const message = body.errors.map((e) => e?.message).filter(Boolean).join('; ') || 'GraphQL query failed'
+    throw new ApiError(message, /permission|forbidden|not allowed/i.test(message) ? 403 : 400)
+  }
+  return body?.data ?? {}
+}
+
+/** Subdomains of the account domains seen in public certificates that no workload serves. The Function picks the domains. */
+export function surface() {
+  return request('/api/surface', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })
+}

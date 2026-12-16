@@ -1,9 +1,16 @@
-import { getAll, getOptional, getPage } from './api.js'
-import { createScanner, SEVERITIES, workloadDomains } from './checks.js'
+import { getAll, getOptional, getPage, surface } from './api.js'
+import { createScanner, SEVERITIES, workloadDomains, looksStatic, contractNotice } from './checks.js'
 import * as store from './store.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
-import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon } from './ui.js'
+import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
+import { renderOverview, renderRisks, renderDomains, accountView, domainRows, controlTiles, domainCards } from './views.js'
+import { severityBar } from './charts.js'
+import { loadAccounting, loadCoverage } from './consumption.js'
+import { renderConsumption } from './consumption-view.js'
+import { scanAccount } from './account-checks.js'
+import { loadActivity, loadTraffic } from './activity.js'
+import { renderActivity, renderTraffic } from './activity-view.js'
 
 const SCAN_CONCURRENCY = 2
 
@@ -20,6 +27,55 @@ const MAX_LOG_LINES = 40
 const PAGE_SIZE = 25
 const SEARCH_DEBOUNCE_MS = 300
 const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '' }
+// "Security Checks" (the app name, home) is the original page: metrics, workload list, drawer and report. Insights and
+// Consumption are added in the header nav. Old hashes from the first tabbed version still land in the right place.
+const INSIGHT_TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'risks', label: 'Risks' },
+  { id: 'domains', label: 'Domains' },
+  { id: 'activity', label: 'Activity' },
+  { id: 'traffic', label: 'Traffic' },
+]
+const LEGACY = { overview: 'insights', risks: 'insights/risks', domains: 'insights/domains', workloads: '' }
+const HEADINGS = {
+  insights: { title: 'Insights', description: 'What to fix first across the scanned workloads: hardening score, open risks by severity and control, and the certificate, headers and DNS of every domain.' },
+  consumption: { title: 'Consumption', description: 'Usage of this account by product and month, and how much of each workload traffic ran through the Firewall and the WAF.' },
+}
+
+/** { page: checks | insights | consumption | report, sub } from the URL hash, so back, forward and links keep the view. */
+function route() {
+  let id = location.hash.replace(/^#/, '')
+  if (LEGACY[id] != null) id = LEGACY[id]
+  const [page, sub] = id.split('/')
+  if (page === 'insights') return { page, sub: INSIGHT_TABS.some((t) => t.id === sub) ? sub : 'overview' }
+  if (page === 'consumption' || page === 'report') return { page }
+  return { page: 'checks' }
+}
+
+const currentTab = () => route().page
+
+function hashFor(page, sub) {
+  if (page === 'checks') return ''
+  if (page === 'insights') return sub && sub !== 'overview' ? `insights/${sub}` : 'insights'
+  return page
+}
+
+function go(page, sub) {
+  const next = hashFor(page, sub)
+  if (location.hash.replace(/^#/, '') === next) render()
+  else if (next) location.hash = next
+  else history.pushState(null, '', location.pathname + location.search), render()
+}
+
+/** Marks the header nav item of the current page. */
+function markNav() {
+  const page = currentTab()
+  for (const a of document.querySelectorAll('.azc-header__nav a, .azc-menu__nav-mirror')) {
+    const target = (a.getAttribute('href') || '').replace(/^#/, '').split('/')[0]
+    if (target === page) a.setAttribute('aria-current', 'page')
+    else a.removeAttribute('aria-current')
+  }
+}
 
 const state = {
   user: null,
@@ -37,6 +93,76 @@ const state = {
   switchReason: null,
   switchStatus: null,
   account: null,
+  riskFilter: {},
+  consumption: { accounting: null, coverage: null, error: null, loading: false, metric: null },
+  activity: { data: null, loading: false, error: null },
+  traffic: { data: null, loading: false, error: null },
+  accountRunning: false,
+  surface: { data: null, loading: false, error: null },
+}
+
+/** Loads one of the event or metric views into state[key]; a newer sign-in or account switch discards the answer. */
+async function loadInto(key, loader) {
+  const token = loadToken
+  state[key] = { ...state[key], loading: true, error: null }
+  render()
+  try {
+    const data = await loader()
+    if (token !== loadToken) return
+    state[key] = { data, loading: false, error: null }
+  } catch (error) {
+    if (token !== loadToken) return
+    state[key] = { ...state[key], loading: false, error }
+  }
+  render()
+}
+
+/** Account-wide checks: Data Stream, DNSSEC and unused resources, saved apart from the workloads. */
+async function checkAccount() {
+  if (state.accountRunning) return
+  const token = loadToken
+  state.accountRunning = true
+  render()
+  try {
+    const result = await scanAccount({ coverage: coverageForScan })
+    if (token !== loadToken) return
+    store.saveAccountScan({ at: new Date().toISOString(), ...result })
+    toast('Account-wide checks done.', 'success')
+  } catch (error) {
+    if (token === loadToken) toast(`Account-wide checks failed: ${error.message}`, 'danger')
+  } finally {
+    if (token === loadToken) {
+      state.accountRunning = false
+      render()
+    }
+  }
+}
+
+/**
+ * Reads year-to-date accounting and the last 30 days of protection coverage. Coverage failing alone leaves the tab
+ * working; accounting failing shows why (403 means no billing read access).
+ */
+async function loadConsumption() {
+  const token = loadToken
+  state.consumption = { ...state.consumption, loading: true, error: null }
+  if (currentTab() === 'consumption') render()
+  const [accounting, coverage, names] = await Promise.allSettled([loadAccounting(), loadCoverage(), getAll('/v4/workspace/workloads')])
+  if (token !== loadToken) return
+  if (names.status === 'fulfilled') remember(names.value)
+  state.consumption = {
+    ...state.consumption,
+    loading: false,
+    accounting: accounting.status === 'fulfilled' ? accounting.value : null,
+    coverage: coverage.status === 'fulfilled' ? coverage.value : null,
+    error: accounting.status === 'rejected' ? accounting.reason : null,
+  }
+  if (currentTab() === 'consumption') render()
+}
+
+/** Coverage for the scanner: the one already read, or a fresh read shared with the Consumption tab. */
+function coverageForScan() {
+  if (state.consumption.coverage) return Promise.resolve(state.consumption.coverage)
+  return loadCoverage().then((c) => ((state.consumption = { ...state.consumption, coverage: c }), c))
 }
 
 const toast = (message, severity = 'info') => AzionCommunity.toast(message, { severity })
@@ -68,8 +194,10 @@ function renderActions() {
   const busy = state.running || state.listing
   actions.replaceChildren(
     state.canSwitch ? button('Switch account', switchAccount, 'outlined', { disabled: busy }) : '',
-    button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }),
-    button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size }),
+    currentTab() === 'checks' ? button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }) : '',
+    currentTab() === 'checks' || state.selected.size
+      ? button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size })
+      : '',
     button(state.listing ? 'Listing workloads…' : busy ? 'Scanning…' : 'Scan all', scanAll, 'primary', { disabled: busy || state.listing || state.total === 0 }),
   )
 }
@@ -94,6 +222,13 @@ function renderMetrics(saved) {
     metricCard('Open high risks', String(sum('high'))),
     metricCard('Resolved since previous scan', String(resolved)),
   ])
+}
+
+/** A workload from the loaded pages, or rebuilt from saved results when it was opened from another tab. */
+function workloadById(id) {
+  if (state.known.has(id)) return state.known.get(id)
+  const entry = store.targetHistory(id)
+  return entry ? { id: entry.id ?? id, name: entry.name, domains: entry.domains || [] } : null
 }
 
 function statusCell(w, entry) {
@@ -135,7 +270,7 @@ async function loadPage(page) {
 }
 
 function refreshList() {
-  if (!state.user || location.hash === '#report') return
+  if (!state.user || currentTab() !== 'checks') return
   document.getElementById('workload-list')?.replaceWith(renderWorkloadList())
   content.querySelector('.metrics')?.replaceWith(renderMetrics(store.loadAll()))
   renderActions()
@@ -245,11 +380,11 @@ function renderToolbar() {
         store.saveSettings(state.settings)
       },
     }),
-    el('span', { text: 'External origin probe' }),
+    el('span', { text: 'External checks' }),
   ])
   return el('div', { class: 'toolbar' }, [
     search,
-    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion.' })]),
+    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion, and workload domains to dns.google to check where they point.' })]),
   ])
 }
 
@@ -258,12 +393,66 @@ function setHeading({ title, description }) {
   pageDescription.textContent = description
 }
 
+function renderInsightTabs(saved, active) {
+  const view = accountView(saved)
+  const counts = { risks: view.open.length || null, domains: view.entries.length ? domainRows(saved).length || null : null }
+  return el(
+    'div',
+    { class: 'azc-tabs app-tabs', role: 'tablist', 'aria-label': 'Insights' },
+    INSIGHT_TABS.map((t) =>
+      el('button', { type: 'button', class: 'azc-tab', role: 'tab', 'aria-selected': String(t.id === active), onClick: () => go('insights', t.id) }, [
+        el('span', { text: t.label }),
+        counts[t.id] != null ? el('span', { class: 'app-tabs__count', text: String(counts[t.id]) }) : null,
+      ]),
+    ),
+  )
+}
+
+const openRisks = (filter) => {
+  state.riskFilter = filter
+  go('insights', 'risks')
+  window.scrollTo({ top: 0 })
+}
+
+function renderConsumptionPage() {
+  const c = state.consumption
+  if (!c.accounting && !c.loading && !c.error) queueMicrotask(loadConsumption)
+  return renderConsumption(c, {
+    onLoad: loadConsumption,
+    onMetric: (metric) => ((state.consumption = { ...state.consumption, metric }), render()),
+    onFilter: (coverageFilter) => ((state.consumption = { ...state.consumption, coverageFilter }), render()),
+    onOpenWorkload: (id) => openDrawer(Number(id)),
+    workloadName: (id) => workloadById(Number(id))?.name || null,
+    isStatic: (id) => {
+      const w = workloadById(Number(id))
+      return w ? isStaticWorkload(w) : false
+    },
+    accountName: state.account?.name,
+  })
+}
+
 function render() {
+  markNav()
   if (!state.user) return
-  if (location.hash === '#report') return renderReportView()
-  setHeading(LIST_HEADING)
+  const { page, sub } = route()
+  if (page === 'report') return renderReportView()
+  const saved = store.loadAll()
+  setHeading(HEADINGS[page] || LIST_HEADING)
   renderActions()
-  content.replaceChildren(renderMetrics(store.loadAll()), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
+  if (page === 'insights') {
+    let view
+    if (sub === 'risks') view = renderRisks(saved, state.riskFilter, { onFilter: (f) => ((state.riskFilter = f), render()), onOpenWorkload: openDrawer })
+    else if (sub === 'domains') view = renderDomains(saved, { onOpenWorkload: openDrawer, surface: state.surface, onSurface: () => loadInto('surface', surface), externalOff: !state.settings.external })
+    else if (sub === 'activity') {
+      if (!state.activity.data && !state.activity.loading && !state.activity.error) queueMicrotask(() => loadInto('activity', loadActivity))
+      view = renderActivity(state.activity, { onLoad: () => loadInto('activity', loadActivity), onRisks: openRisks })
+    } else if (sub === 'traffic') {
+      if (!state.traffic.data && !state.traffic.loading && !state.traffic.error) queueMicrotask(() => loadInto('traffic', loadTraffic))
+      view = renderTraffic(state.traffic, { onLoad: () => loadInto('traffic', loadTraffic) })
+    } else view = renderOverview(saved, { total: state.total, busy: state.running || state.listing, onScanAll: scanAll, onOpenWorkload: openDrawer, onRisks: openRisks, onCheckAccount: checkAccount, accountRunning: state.accountRunning, externalOff: !state.settings.external, onExternal: () => ((state.settings.external = true), store.saveSettings(state.settings), toast('External checks on. Scan again to test origins and DNS.', 'success'), render()) })
+    content.replaceChildren(renderInsightTabs(saved, sub), sub === 'overview' ? renderRunPanel() || '' : '', view)
+  } else if (page === 'consumption') content.replaceChildren(renderConsumptionPage())
+  else content.replaceChildren(renderMetrics(saved), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
   if (state.drawerId != null) renderDrawer()
 }
 
@@ -313,7 +502,7 @@ function refreshProgress() {
   if (frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
-    if (location.hash === '#report') return
+    if (currentTab() === 'report') return
     const panel = document.getElementById('run-panel')
     const next = renderRunPanel()
     if (panel && next) panel.replaceWith(next)
@@ -358,12 +547,15 @@ async function scanAll() {
     state.listing = false
     renderActions()
   }
-  if (all?.length) await scan(all.map((w) => w.id))
+  if (all?.length) {
+    await scan(all.map((w) => w.id))
+    await checkAccount()
+  }
 }
 
 async function scan(ids) {
   if (state.running || !ids.length) return
-  const targets = ids.map((id) => state.known.get(id)).filter(Boolean)
+  const targets = ids.map(workloadById).filter(Boolean)
   state.running = true
   state.run = {
     total: targets.length,
@@ -373,10 +565,11 @@ async function scan(ids) {
     items: new Map(targets.map((w) => [w.id, { name: w.name, status: 'queued', steps: [], current: '' }])),
     expanded: new Map(),
   }
-  if (location.hash === '#report') location.hash = ''
+  // The progress panel lives on the original page and on Insights > Overview.
+  if (!(currentTab() === 'checks' || (currentTab() === 'insights' && route().sub === 'overview'))) go('checks')
   render()
   document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  const scanner = createScanner({ external: state.settings.external })
+  const scanner = createScanner({ external: state.settings.external, isStatic: (w, domains) => isStaticWorkload(w, domains), coverage: coverageForScan })
   const queue = [...targets]
 
   async function worker() {
@@ -412,6 +605,40 @@ async function scan(ids) {
   if (done) toast(`Scanned ${done} workload${done === 1 ? '' : 's'}.`, state.run.failed ? 'warn' : 'success')
 }
 
+const CHECK_TITLE = (f) => f.title.replace(/ \(not applicable to static content\)$/, '')
+
+/** The user's choice wins; without one, the workload name and domains decide. */
+function isStaticWorkload(w, domains = workloadDomains(w)) {
+  const choice = store.staticChoice(w.id)
+  return choice ?? looksStatic(w.name, domains)
+}
+
+function staticToggle(w) {
+  const choice = store.staticChoice(w.id)
+  const guessed = looksStatic(w.name, workloadDomains(w))
+  const note =
+    choice == null
+      ? guessed
+        ? 'Detected from the name. WAF, rate limit and Bot Manager checks do not apply.'
+        : 'Mark it when the workload serves only static files (images, CSS, JS, fonts, downloads).'
+      : 'Set by you. Applies from the next scan.'
+  return el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
+    el('label', { class: 'azc-check' }, [
+      el('input', {
+        type: 'checkbox',
+        checked: isStaticWorkload(w),
+        onChange: (e) => {
+          // Going back to the guess clears the choice, so a later rename is picked up again.
+          store.setStaticChoice(w.id, e.target.checked === guessed ? null : e.target.checked)
+          renderDrawer()
+        },
+      }),
+      el('span', { text: 'Static content only' }),
+    ]),
+    el('span', { class: 'toolbar__note', text: note }),
+  ])
+}
+
 function findingCard(f) {
   return el('div', { class: 'azc-card azc-card--compact finding' }, [
     el('div', { class: 'azc-row' }, [f.status === 'fail' ? severityTag(f.severity) : statusTag(f.status), el('span', { class: 'azc-tag', text: f.control })]),
@@ -420,6 +647,7 @@ function findingCard(f) {
     f.detail ? el('div', { class: 'finding__text', text: f.detail }) : null,
     f.evidence?.length ? el('ul', { class: 'finding__evidence' }, f.evidence.map((e) => el('li', { text: e }))) : null,
     f.status !== 'pass' ? el('div', { class: 'finding__text', text: f.recommendation }) : null,
+    f.status === 'fail' ? contractNote(contractNotice(f.id)) : null,
   ])
 }
 
@@ -428,7 +656,7 @@ function section(title, children) {
 }
 
 function renderDrawer() {
-  const w = state.known.get(state.drawerId)
+  const w = workloadById(state.drawerId)
   if (!w) return closeDrawer()
   const entry = store.targetHistory(w.id)
   const last = latest(entry)
@@ -439,7 +667,7 @@ function renderDrawer() {
   )
 
   if (!last) {
-    drawerBody.replaceChildren(el('div', { class: 'azc-empty' }, [el('span', { text: 'This workload has not been scanned yet.' })]))
+    drawerBody.replaceChildren(staticToggle(w), el('div', { class: 'azc-empty' }, [el('span', { text: 'This workload has not been scanned yet.' })]))
     return
   }
 
@@ -448,16 +676,23 @@ function renderDrawer() {
   const open = last.findings.filter((f) => f.status === 'fail').sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity))
   const inconclusive = last.findings.filter((f) => f.status === 'inconclusive')
   const passed = last.findings.filter((f) => f.status === 'pass')
+  const notApplicable = last.findings.filter((f) => f.status === 'not_applicable')
 
   drawerBody.replaceChildren(
+    staticToggle(w),
     el('div', { class: 'score-row' }, [
-      el('span', { class: 'azc-metric', text: String(last.summary.score) }),
+      el('span', { class: 'azc-metric', text: String(last.summary.score), title: 'Hardening score: protections applied and configured, not how effectively they block attacks.' }),
       el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
         el('div', { class: 'azc-row' }, [scoreTag(last.summary.score), delta(last.summary.score, prev?.summary.score)]),
         el('span', { class: 'azc-meta', text: `Scanned ${formatDate(last.at)}${last.external ? '' : ' · external probe off'}` }),
       ]),
       sparkline(entry.scans.slice(-12).map((s) => s.summary.score), 120, 32),
     ]),
+    section('Controls', controlTiles(last.findings)),
+    (() => {
+      const rows = domainRows({ targets: { [w.id]: entry } })
+      return rows.length ? section(`Domains (${rows.length})`, domainCards(rows)) : null
+    })(),
     prev
       ? section('Since the previous scan', [
           el('p', { class: 'finding__text', text: `${diff.resolved.length} resolved, ${diff.added.length} new, ${diff.persisting.length} still open (previous scan ${formatDate(prev.at)}).` }),
@@ -467,6 +702,7 @@ function renderDrawer() {
       : null,
     section(`Open risks (${open.length})`, open.length ? open.map(findingCard) : el('p', { class: 'finding__text', text: 'No open risks.' })),
     inconclusive.length ? section(`Inconclusive (${inconclusive.length})`, inconclusive.map(findingCard)) : null,
+    notApplicable.length ? section(`Not applicable (${notApplicable.length})`, el('ul', { class: 'pass-list' }, notApplicable.map((f) => el('li', { text: `${CHECK_TITLE(f)} · ${f.resource.name}` })))) : null,
     section(`Passed (${passed.length})`, el('ul', { class: 'pass-list' }, passed.map((f) => el('li', { text: `${f.title} · ${f.resource.name}` })))),
     section(
       'History',
@@ -503,8 +739,7 @@ function reportEntries() {
 function openReport(ids = null) {
   state.reportIds = ids
   closeDrawer()
-  if (location.hash === '#report') render()
-  else location.hash = 'report'
+  go('report')
   window.scrollTo({ top: 0 })
 }
 
@@ -517,13 +752,13 @@ function renderReportView() {
     description: `${state.account?.name || user?.name || 'Azion account'}${state.account?.clientId || user?.clientId ? ` · account ${state.account?.clientId || user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
   })
   actions.replaceChildren(
-    button('Back to workloads', () => ((state.reportIds = null), (location.hash = '')), 'outlined'),
+    button('Back to workloads', () => ((state.reportIds = null), go('checks')), 'outlined'),
     button('Print', () => window.print(), 'secondary', { disabled: !entries.length }),
   )
   closeDrawer()
   content.replaceChildren(
     entries.length
-      ? buildReport({ entries })
+      ? buildReport({ entries, account: store.accountHistory() })
       : el('div', { class: 'azc-card azc-empty' }, [el('span', { text: 'No scanned workload in this selection. Scan at least one workload to build the report.' })]),
   )
 }
@@ -583,7 +818,7 @@ function applySwitch(status) {
   state.switchStatus = status
   state.canSwitch = Boolean(status.available)
   state.switchReason = status.reason || (status.available ? null : 'console_unavailable')
-  if (location.hash !== '#report') renderActions()
+  if (currentTab() !== 'report') renderActions()
 }
 
 /**
@@ -623,6 +858,11 @@ async function load(session) {
   state.account = account
   store.useAccount(session.user, account)
   state.known = new Map()
+  state.consumption = { accounting: null, coverage: null, error: null, loading: false, metric: null }
+  state.activity = { data: null, loading: false, error: null }
+  state.traffic = { data: null, loading: false, error: null }
+  state.accountRunning = false
+  state.surface = { data: null, loading: false, error: null }
   state.selected.clear()
   state.list = { ...EMPTY_LIST }
   state.total = null
@@ -633,6 +873,7 @@ async function load(session) {
 
 document.getElementById('drawer-close').addEventListener('click', closeDrawer)
 window.addEventListener('hashchange', render)
+window.addEventListener('popstate', render)
 
 let printTheme = null
 window.addEventListener('beforeprint', () => {
@@ -650,7 +891,10 @@ document.addEventListener('keydown', (e) => {
 
 AzionCommunity.init({
   appName: 'Security Checks',
-  nav: [],
+  nav: [
+    { label: 'Insights', href: '#insights' },
+    { label: 'Consumption', href: '#consumption' },
+  ],
   menu: [
     { label: 'Report', onClick: () => openReport() },
     { label: 'Clear saved results', onClick: clearResults, danger: true },
